@@ -1,6 +1,6 @@
 {
     "schema_version": 1,
-    "version": "1.0.0",
+    "version": "1.1.0",
     "gpus": [{
             "index": 0,
             "name": "NVIDIA GeForce RTX 5050",
@@ -2469,6 +2469,1277 @@
                 "mpeg1": true,
                 "mpeg2": true,
                 "vc1": true
+            }
+        },
+        {
+            "index": 130,
+            "name": "AMD Radeon RX 9070 XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 131,
+            "name": "AMD Radeon RX 9070",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 132,
+            "name": "AMD Radeon RX 9070 GRE",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 133,
+            "name": "AMD Radeon RX 9060 XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 134,
+            "name": "AMD Radeon RX 9060",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 135,
+            "name": "AMD Radeon RX 9050",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 136,
+            "name": "AMD Radeon RX 7900 XTX",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 137,
+            "name": "AMD Radeon RX 7900 XT",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 138,
+            "name": "AMD Radeon RX 7900 GRE",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 139,
+            "name": "AMD Radeon RX 7800 XT",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 140,
+            "name": "AMD Radeon RX 7700 XT",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 141,
+            "name": "AMD Radeon RX 7700",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 142,
+            "name": "AMD Radeon RX 7600 XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 143,
+            "name": "AMD Radeon RX 7600",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 144,
+            "name": "AMD Radeon RX 7400",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 145,
+            "name": "AMD Radeon RX 6950 XT",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 146,
+            "name": "AMD Radeon RX 6900 XT",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 147,
+            "name": "AMD Radeon RX 6800 XT",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 148,
+            "name": "AMD Radeon RX 6800",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 149,
+            "name": "AMD Radeon RX 6750 XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 150,
+            "name": "AMD Radeon RX 6700 XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 151,
+            "name": "AMD Radeon RX 6700",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 152,
+            "name": "AMD Radeon RX 6650 XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 153,
+            "name": "AMD Radeon RX 6600 XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 154,
+            "name": "AMD Radeon RX 6600",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 155,
+            "name": "AMD Radeon RX 6500 XT",
+            "backend": "amf",
+            "encoder_engines": 0,
+            "encode": {
+                "hevc": false,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 156,
+            "name": "AMD Radeon RX 6400",
+            "backend": "amf",
+            "encoder_engines": 0,
+            "encode": {
+                "hevc": false,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 157,
+            "name": "AMD Radeon RX 7900M",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 158,
+            "name": "AMD Radeon RX 7800M",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 159,
+            "name": "AMD Radeon RX 7700S",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 160,
+            "name": "AMD Radeon RX 7600M XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 161,
+            "name": "AMD Radeon RX 7600M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 162,
+            "name": "AMD Radeon RX 7600S",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 163,
+            "name": "AMD Radeon RX 6850M XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 164,
+            "name": "AMD Radeon RX 6800M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 165,
+            "name": "AMD Radeon RX 6700M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 166,
+            "name": "AMD Radeon RX 6650M XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 167,
+            "name": "AMD Radeon RX 6650M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 168,
+            "name": "AMD Radeon RX 6600M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 169,
+            "name": "AMD Radeon RX 6800S",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 170,
+            "name": "AMD Radeon RX 6700S",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 171,
+            "name": "AMD Radeon RX 6600S",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 172,
+            "name": "AMD Radeon RX 6550M",
+            "backend": "amf",
+            "encoder_engines": 0,
+            "encode": {
+                "hevc": false,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 173,
+            "name": "AMD Radeon RX 6500M",
+            "backend": "amf",
+            "encoder_engines": 0,
+            "encode": {
+                "hevc": false,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 174,
+            "name": "AMD Radeon RX 6450M",
+            "backend": "amf",
+            "encoder_engines": 0,
+            "encode": {
+                "hevc": false,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 175,
+            "name": "AMD Radeon RX 6300M",
+            "backend": "amf",
+            "encoder_engines": 0,
+            "encode": {
+                "hevc": false,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 176,
+            "name": "AMD Radeon RX 6550S",
+            "backend": "amf",
+            "encoder_engines": 0,
+            "encode": {
+                "hevc": false,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 177,
+            "name": "AMD Radeon Vega 8 Graphics",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 178,
+            "name": "AMD Radeon Vega 7 Graphics",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 179,
+            "name": "AMD Radeon Vega 6 Graphics",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 180,
+            "name": "AMD Radeon 680M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 181,
+            "name": "AMD Radeon 660M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 182,
+            "name": "AMD Radeon 610M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 183,
+            "name": "AMD Radeon 780M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 184,
+            "name": "AMD Radeon 760M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 185,
+            "name": "AMD Radeon 740M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 186,
+            "name": "AMD Radeon 890M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 187,
+            "name": "AMD Radeon 880M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 188,
+            "name": "AMD Radeon 860M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 189,
+            "name": "AMD Radeon 840M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 190,
+            "name": "AMD Radeon 820M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 191,
+            "name": "AMD Radeon 8060S Graphics",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 192,
+            "name": "AMD Radeon 8050S Graphics",
+            "backend": "amf",
+            "encoder_engines": 2,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": true,
+                "vp9": true
+            }
+        },
+        {
+            "index": 193,
+            "name": "AMD Radeon RX 5700 XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 194,
+            "name": "AMD Radeon RX 5700",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 195,
+            "name": "AMD Radeon RX 5600 XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 196,
+            "name": "AMD Radeon RX 5500 XT",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 197,
+            "name": "AMD Radeon RX 5500",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 198,
+            "name": "AMD Radeon RX 5300",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 199,
+            "name": "AMD Radeon RX 5600M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 200,
+            "name": "AMD Radeon RX 5500M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 201,
+            "name": "AMD Radeon RX 5300M",
+            "backend": "amf",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": false
+            },
+            "decode": {
+                "h264": true,
+                "hevc": true,
+                "av1": false,
+                "vp9": true
+            }
+        },
+        {
+            "index": 202,
+            "name": "Intel Arc A310",
+            "backend": "qsv",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "mpeg2": true,
+                "h264": true,
+                "hevc": true,
+                "vp9": true,
+                "av1": true
+            }
+        },
+        {
+            "index": 203,
+            "name": "Intel Arc A380",
+            "backend": "qsv",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "mpeg2": true,
+                "h264": true,
+                "hevc": true,
+                "vp9": true,
+                "av1": true
+            }
+        },
+        {
+            "index": 204,
+            "name": "Intel Arc A580",
+            "backend": "qsv",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "mpeg2": true,
+                "h264": true,
+                "hevc": true,
+                "vp9": true,
+                "av1": true
+            }
+        },
+        {
+            "index": 205,
+            "name": "Intel Arc A750",
+            "backend": "qsv",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "mpeg2": true,
+                "h264": true,
+                "hevc": true,
+                "vp9": true,
+                "av1": true
+            }
+        },
+        {
+            "index": 206,
+            "name": "Intel Arc A770",
+            "backend": "qsv",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "mpeg2": true,
+                "h264": true,
+                "hevc": true,
+                "vp9": true,
+                "av1": true
+            }
+        },
+        {
+            "index": 207,
+            "name": "Intel Arc B570",
+            "backend": "qsv",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "mpeg2": true,
+                "h264": true,
+                "hevc": true,
+                "vp9": true,
+                "av1": true
+            }
+        },
+        {
+            "index": 208,
+            "name": "Intel Arc B580",
+            "backend": "qsv",
+            "encoder_engines": 1,
+            "encode": {
+                "hevc": true,
+                "av1": true
+            },
+            "decode": {
+                "mpeg2": true,
+                "h264": true,
+                "hevc": true,
+                "vp9": true,
+                "av1": true
             }
         }
     ]

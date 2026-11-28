@@ -1459,5 +1459,70 @@ class NonStrictValidationTests(unittest.TestCase):
             _close_window(window)
 
 
+class MultiBackendTests(unittest.TestCase):
+    def test_probe_is_authoritative_and_no_nvidia_is_required(self):
+        configured = cf.load_gpu_config(ROOT / "gpus.json")
+        with mock.patch.object(cf, "detect_nvidia_gpus", side_effect=cf.TranscodeError("missing")), \
+             mock.patch.object(cf, "detect_windows_gpu_models", return_value={
+                 "amf": "AMD Radeon RX 9070 XT", "qsv": "Intel Arc B580",
+             }):
+            amd, intel = cf.discover_encoding_devices(configured, "nvidia-smi")
+        self.assertIn("av1", amd.encode)
+        self.assertIn("hevc", intel.decode)
+        with mock.patch.object(cf, "probe_encoder", side_effect=lambda _, gpu, codec: gpu == intel and codec == "av1"), \
+             mock.patch.object(cf, "available_ffmpeg_encoders", return_value={"libsvtav1"}):
+            devices = cf.prepare_encoding_devices("ffmpeg", [amd, intel], "av1", "auto", True, cf.ProcessController())
+        self.assertEqual([gpu.backend for gpu in devices], ["qsv", "cpu"])
+        self.assertEqual([slot.gpu.backend for slot in cf.create_slots(devices, "av1")], ["qsv"])
+
+    def test_amf_and_qsv_use_vendor_encode_decode_and_validation_options(self):
+        task = make_task("backends.mkv")
+        settings = cf.replace(make_settings(), resolution=(1280, 720))
+        for backend, vendor in (("amf", "0x1002"), ("qsv", "0x8086")):
+            gpu = cf.GpuCapability(1, backend, 1, frozenset({"hevc"}), frozenset({"hevc"}), backend=backend)
+            command = cf.build_ffmpeg_command(task, gpu, settings, "ffmpeg", True)
+            self.assertEqual(command[command.index("-c:v") + 1], f"hevc_{backend}")
+            self.assertIn("scale=1280:720:flags=lanczos", command[command.index("-vf") + 1])
+            self.assertNotIn("-rc-lookahead", command)
+            validation = cf.build_validation_decode_command(task.output, "ffmpeg", gpu.index, gpu)
+            self.assertIn(f"d3d11va=cf_d3d:,vendor_id={vendor}", validation)
+            self.assertIn("-xerror", validation)
+            self.assertIn("d3d11", validation)
+
+    def test_retry_order_codec_and_cancel(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel), tempfile.TemporaryDirectory() as folder:
+                task = cf.replace(make_task("retry.mp4"), output=Path(folder) / "output.mp4")
+                devices = [
+                    cf.GpuCapability(i, backend, 1, frozenset({"hevc"}),
+                                     frozenset({"hevc"}) if backend == "amf" else frozenset(),
+                                     backend=backend)
+                    for i, backend in enumerate(("amf", "qsv", "cpu"))
+                ]
+                controller = cf.ProcessController()
+                attempted = []
+
+                def run(command, *_args):
+                    attempted.append((command[command.index("-c:v") + 1], "-hwaccel" in command))
+                    if cancel:
+                        controller.cancel_event.set()
+                    return (0, "") if attempted[-1][0] == "libx265" else (1, "encoder failed")
+
+                with mock.patch.object(cf, "run_ffmpeg", side_effect=run), \
+                     mock.patch.object(cf, "validate_existing_output", return_value=(True, "verified")) as validate:
+                    result = cf.encode_task(cf.EncoderSlot(devices[0], 0), task, make_settings(),
+                                            cf.QueueView(0, 1, 30, 0), "ffmpeg", False, True,
+                                            controller, validation_gpus=devices)
+                if cancel:
+                    self.assertEqual(attempted, [("hevc_amf", True)])
+                    self.assertFalse(result[1])
+                    validate.assert_not_called()
+                else:
+                    self.assertEqual(attempted, [("hevc_amf", True), ("hevc_amf", False),
+                                                 ("hevc_qsv", False), ("libx265", False)])
+                    self.assertTrue(result[1])
+                    self.assertEqual(validate.call_args.args[9][0].backend, "cpu")
+
+
 if __name__ == "__main__":
     unittest.main()

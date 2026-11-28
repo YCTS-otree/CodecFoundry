@@ -29,3 +29,12 @@
 
 ### Notes
 - 使用 Advanced Installer 命令行构建并验证 Windows 安装包，构建步骤见 AIP_BUILD.md。
+
+## v1.5.0 - 2026-11-28
+
+### Added
+- Windows 支持 AMD AMF 和 Intel Quick Sync 的 HEVC / AV1 编码与完整解码校验，并补充 AMD 和 Intel GPU 能力表。
+- 设置和命令行支持自动或手动选择 NVIDIA、AMD、Intel 及 CPU 编码后端。使用短片试编码确认硬件能力。
+
+### Changed
+- 硬件路径失败时重试 CPU 解码、其他可用硬件编码器和同格式 CPU 编码。CPU 编码结果仍需通过完整校验。

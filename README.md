@@ -1,6 +1,6 @@
-# CodecFoundry v1.4.1 · NVIDIA HEVC / AV1 批量视频压制
+# CodecFoundry v1.5.0 · HEVC / AV1 批量视频压制
 
-当前源码入口为 `CodecFoundry.pyw`，应用内部版本为 1.4.1：PySide6 界面与 FFmpeg/NVENC 调度后端均
+当前源码入口为 `CodecFoundry.pyw`，应用内部版本为 1.5.0：PySide6 界面与 FFmpeg 编码调度均
 内置在同一个源码文件中。程序读取 `gpus.json`，按每块卡的编码、解码能力和
 `encoder_engines` 数量调度多个视频。
 
@@ -59,7 +59,18 @@ PySide6 界面采用深灰背景、蓝色操作按钮、橙色进度条和紫色
 
 ## 快速使用
 
-要求 Python 3.10+、PySide6，以及可正常运行的 NVIDIA 驱动和 `nvidia-smi`。
+源码运行需要 Python 3.10+ 和 PySide6。硬件编码支持 NVIDIA NVENC、AMD AMF 和 Intel Quick Sync。
+在 Windows 上使用对应显卡驱动。CPU 编码可用 FFmpeg 的 libx265（HEVC）或 libsvtav1（AV1）。
+
+在设置中的「编码后端」选择自动、NVIDIA、AMD、Intel 或 CPU。命令行使用
+`--backend auto|nvenc|amf|qsv|cpu`。自动模式会让候选硬件实际编码三帧，再将任务分配给通过试编码的设备。
+单个任务失败时，先用相同编码器改为 CPU 解码，再尝试其他可用硬件编码器，最后尝试相同格式的 CPU 编码。
+选定某个硬件后端时，硬件尝试限定在该后端。使用 `--no-software-fallback` 可禁用自动切换到 CPU 编解码。
+`--doctor` 显示实际试编码结果。AMD 和 Intel 当前各使用一个默认设备，NVIDIA 保留逐卡调度。
+
+`gpus.json` 中的型号用于估计解码能力和并行槽数。AMD 型号沿用 CPVC 能力表，Intel Arc 型号参考
+[Intel 官方编解码能力表](https://www.intel.com/content/www/us/en/support/articles/000098345/graphics.html)。
+新型号和 OEM 型号也参与试编码，最终可用性取决于 FFmpeg、驱动和试编码结果。
 FFmpeg/ffprobe 无需手动安装：启动阶段程序先检测 `%APPDATA%\CodecFoundry\ffmpeg`
 中的应用自带版本（含 gyan git 构建与无正式版本号构建的兼容判定，最终以
 `-fps_mode` 能力为准），其次复用 `%APPDATA%` 下 FlashCut / DJI DPVC 自带的
@@ -123,10 +134,9 @@ CF `>= 1.2.0`。
 压制成功后会把源视频的文件修改时间复制到输出；在 Windows 上还会一并恢复文件创建时间。
 
 发现同名输出时不会只凭文件名跳过：程序先用 FFprobe 比较编码、分辨率、帧率和时长，
-再让 FFmpeg 使用已选 NVIDIA GPU 的 CUDA/NVDEC 完整解码视频流。校验解码不会回退到
-CPU；GPU 路径失败即判定校验失败。只有完整解码成功且时长差在容差内才跳过；空文件、
-损坏、无法硬件解码或时长不一致的输出会自动覆盖重做。每次编码完成后也会对最终输出执行
-同样的 GPU 完整解码校验，非严格模式默认开启，也可在设置中关闭。开启时，最终校验失败时，弹窗列出编码、分辨率、帧率、时长的期望值与实际值，以及校验失败原因，由用户选择保留或删除输出；关闭提示默认保留。保留的输出仍标记“校验未通过”，不计为校验成功，日志和报告记录用户的保留选择。此设置用于之后启动的 GUI 任务；关闭后，校验失败的输出会删除并报告失败。显式使用 `--overwrite` 只跳过
+再由 FFmpeg 做完整解码校验。硬件任务使用 NVDEC 或 D3D11VA，必要时尝试其他可用 GPU，
+CPU 编码路径使用 CPU 完整解码校验。只有元数据符合要求且完整解码成功才跳过已有输出。
+最终校验仍使用相同的检查。非严格模式默认开启，也可在设置中关闭。最终校验失败时，弹窗列出编码、分辨率、帧率、时长的期望值与实际值，以及校验失败原因，由用户选择保留或删除输出；关闭提示默认保留。保留的输出仍标记“校验未通过”，不计为校验成功，日志和报告记录用户的保留选择。此设置用于之后启动的 GUI 任务；关闭后，校验失败的输出会删除并报告失败。显式使用 `--overwrite` 只跳过
 已有输出预检，不会跳过编码后的最终校验。跳过项会单独写入日志和报告，不计为失败。
 如果源视频本身无法被 FFprobe 读取（例如 MP4 缺少 `moov atom`），GUI 会立即暂停任务规划并
 置顶弹窗，提供“暂停”“跳过”“打开视频所在位置”三个选择。打开所在位置后决策窗口仍会

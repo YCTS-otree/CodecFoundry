@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CodecFoundry v1.4.1: single-file PySide6 NVENC transcoder.
+"""CodecFoundry v1.5.0: single-file PySide6 video transcoder.
 
 The backend and desktop UI intentionally live in this one source file.  The GPU
 capability database remains external data: driver/runtime discovery tells us which
@@ -121,7 +121,7 @@ VIDEO_EXTENSIONS = {
     ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4",
     ".mpeg", ".mpg", ".mts", ".ts", ".webm", ".wmv",
 }
-CODECFOUNDRY_VERSION = "1.4.1"
+CODECFOUNDRY_VERSION = "1.5.0"
 PREFERENCES_FORMAT_VERSION = "1.3.7"
 MIN_PREFERENCES_FORMAT_VERSION = (1, 3, 7, 0)
 HEVC_TO_AV1_CQ_RATIO = 1.235
@@ -182,7 +182,7 @@ class InputPlanningPaused(TranscodeError):
     """The operator paused planning after an unreadable input was found."""
 
 
-def run_captured_text(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+def run_captured_text(command: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     """Run a tool whose redirected output is UTF-8, regardless of Windows locale.
 
     Spawns via Popen so the child PID joins the app-wide process tracker: a
@@ -198,7 +198,12 @@ def run_captured_text(command: Sequence[str]) -> subprocess.CompletedProcess[str
         creationflags=windows_creation_flags(),
     )
     _track_process(process.pid)
-    stdout, stderr = process.communicate()
+    try:
+        stdout, stderr = process.communicate() if timeout is None else process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise
     return subprocess.CompletedProcess(list(command), process.returncode, stdout, stderr)
 
 
@@ -210,12 +215,23 @@ class GpuCapability:
     encode: frozenset[str]
     decode: frozenset[str]
     uuid: str | None = None
+    backend: str = "nvenc"
 
     def can_encode(self, codec: str) -> bool:
         return normalize_codec(codec) in self.encode
 
     def can_decode(self, codec: str) -> bool:
         return normalize_codec(codec) in self.decode
+
+    @property
+    def backend_name(self) -> str:
+        return {"nvenc": "NVENC", "amf": "AMF", "qsv": "Quick Sync", "cpu": "CPU"}[self.backend]
+
+    @property
+    def validation_name(self) -> str:
+        if self.backend == "nvenc":
+            return f"GPU {self.index} / NVDEC"
+        return {"amf": "AMD / D3D11VA", "qsv": "Intel / D3D11VA", "cpu": "CPU"}[self.backend]
 
 
 @dataclass(frozen=True)
@@ -544,6 +560,9 @@ def load_gpu_config(path: Path) -> list[GpuCapability]:
             engines = int(entry["encoder_engines"])
             encode = parse_support(entry["encode"], f"gpus[{number}].encode")
             decode = parse_support(entry["decode"], f"gpus[{number}].decode")
+            backend = entry.get("backend", "nvenc")
+            if backend not in ("nvenc", "amf", "qsv"):
+                raise ValueError(f"未知 GPU 后端：{backend}")
         except KeyError as exc:
             raise TranscodeError(f"gpus 第 {number} 项缺少字段：{exc.args[0]}") from exc
         except (TypeError, ValueError) as exc:
@@ -566,6 +585,7 @@ def load_gpu_config(path: Path) -> list[GpuCapability]:
                 encode=encode,
                 decode=decode,
                 uuid=str(entry["uuid"]) if entry.get("uuid") else None,
+                backend=backend,
             )
         )
     return result
@@ -1017,26 +1037,20 @@ def build_validation_decode_command(
     output: Path,
     ffmpeg: str,
     gpu_index: int,
+    gpu: GpuCapability | None = None,
 ) -> list[str]:
-    """Build a full-stream video validation command that can only use NVDEC.
-
-    Audio and container structure are inspected by FFprobe.  The expensive video
-    decode is deliberately pinned to CUDA so validation never silently consumes a
-    CPU core for software video decoding.
-    """
-    return [
-        ffmpeg,
-        "-hide_banner",
-        "-nostdin",
-        "-v",
-        "error",
-        "-xerror",
-        "-hwaccel",
-        "cuda",
-        "-hwaccel_device",
-        str(gpu_index),
-        "-hwaccel_output_format",
-        "cuda",
+    """Decode the full stream using the selected device, or the explicit CPU path."""
+    if gpu is None:
+        decode_args = ["-hwaccel", "cuda", "-hwaccel_device", str(gpu_index),
+                       "-hwaccel_output_format", "cuda"]
+    elif gpu.backend in ("amf", "qsv"):
+        decode_args = d3d11_device_args(gpu) + [
+            "-hwaccel", "d3d11va", "-hwaccel_device", "cf_d3d",
+            "-hwaccel_output_format", "d3d11",
+        ]
+    else:
+        decode_args = []
+    return [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-xerror", *decode_args,
         "-i",
         str(output),
         "-map",
@@ -1159,18 +1173,21 @@ def validate_existing_output(
     attempts = []
     seen_gpu_indexes: set[int] = set()
     for gpu in validation_gpus:
-        if gpu.index in seen_gpu_indexes or not gpu.can_decode(output_info.codec):
+        if gpu.index in seen_gpu_indexes or not (gpu.backend == "cpu" or gpu.can_decode(output_info.codec)):
             continue
         seen_gpu_indexes.add(gpu.index)
-        attempts.append((gpu.index, f"GPU {gpu.index}"))
+        attempts.append(gpu)
     if not attempts:
         return (
             False,
-            f"没有可用于 {output_info.codec.upper()} 完整解码校验的 NVIDIA GPU",
+            f"没有可用于 {output_info.codec.upper()} 完整解码校验的设备",
         )
     last_error = ""
-    for gpu_index, decode_label in attempts:
-        command = build_validation_decode_command(output, ffmpeg, gpu_index)
+    for gpu in attempts:
+        decode_label = gpu.validation_name
+        command = (build_validation_decode_command(output, ffmpeg, gpu.index)
+                   if gpu.backend == "nvenc"
+                   else build_validation_decode_command(output, ffmpeg, gpu.index, gpu))
         if task_key is None:
             return_code, stderr_text = run_validation_decode(command, controller)
         else:
@@ -1186,14 +1203,14 @@ def validate_existing_output(
             return False, "有效性检查已取消"
         if return_code == 0:
             copy_detail = "；已保留原文件副本" if source_copy else ""
-            return True, f"{decode_label} / NVDEC 可完整解码视频流；{duration_detail}{copy_detail}"
+            return True, f"{decode_label} 可完整解码视频流；{duration_detail}{copy_detail}"
         last_error = error_tail(stderr_text) or "FFmpeg 解码失败"
         if len(attempts) > 1:
             warn(
-                f"{output.name}：GPU {gpu_index} 完整解码校验失败，"
-                "正在尝试下一块可用 GPU"
+                f"{output.name}：{decode_label} 完整解码校验失败，正在尝试其他设备"
             )
-    return False, f"所有可用 GPU 均无法完整解码视频流：{last_error}"
+    devices = "所有可用设备" if any(gpu.backend == "cpu" for gpu in attempts) else "所有可用 GPU"
+    return False, f"{devices}均无法完整解码视频流：{last_error}"
 
 
 def describe_validation_difference(
@@ -1312,10 +1329,10 @@ def make_tasks(
         replacement_reason: str | None = None
         if output.exists() and not overwrite:
             validation_gpu = next(
-                (gpu for gpu in validation_gpus if gpu.can_decode(codec)), None
+                (gpu for gpu in validation_gpus if gpu.backend == "cpu" or gpu.can_decode(codec)), None
             )
             validation_mode = (
-                f"GPU {validation_gpu.index} / NVDEC"
+                validation_gpu.validation_name
                 if validation_gpu is not None
                 else "无可用 GPU"
             )
@@ -1508,13 +1525,146 @@ def make_hlm_tasks(
     return tasks
 
 
-def verify_ffmpeg_encoder(ffmpeg: str, codec: str) -> None:
-    if shutil.which(ffmpeg) is None and not Path(ffmpeg).is_file():
-        raise TranscodeError(f"找不到 FFmpeg：{ffmpeg}")
-    encoder = f"{codec}_nvenc"
-    completed = run_captured_text([ffmpeg, "-hide_banner", "-encoders"])
-    if completed.returncode != 0 or not re.search(rf"\b{re.escape(encoder)}\b", completed.stdout):
-        raise TranscodeError(f"当前 FFmpeg 没有 {encoder} 编码器")
+CPU_ENCODERS = {"hevc": "libx265", "av1": "libsvtav1"}
+BACKENDS = ("nvenc", "amf", "qsv")
+GPU_DECODE_CODECS = frozenset({"h264", "hevc", "av1", "vp9", "mpeg2", "vc1"})
+
+
+def encoder_name(gpu: GpuCapability, codec: str) -> str:
+    return CPU_ENCODERS[codec] if gpu.backend == "cpu" else f"{codec}_{gpu.backend}"
+
+
+def detect_windows_gpu_models() -> dict[str, str]:
+    if os.name != "nt":
+        return {}
+    command = (
+        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); "
+        "Get-CimInstance Win32_VideoController | ForEach-Object {"
+        "'{0}|{1}' -f $_.PNPDeviceID,$_.Name}"
+    )
+    try:
+        result = run_captured_text(["powershell", "-NoProfile", "-Command", command], timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        warn(f"无法检测 AMD / Intel GPU：{exc}")
+        return {}
+    models = {}
+    if result.returncode == 0:
+        for line in result.stdout.splitlines():
+            device, _, name = line.partition("|")
+            for vendor, backend in (("VEN_1002", "amf"), ("VEN_8086", "qsv")):
+                if vendor in device.upper() and name.strip():
+                    # AMF and Quick Sync select the default adapter of their vendor.
+                    models.setdefault(backend, name.strip())
+    return models
+
+
+def discover_encoding_devices(
+    configured: Sequence[GpuCapability], nvidia_smi: str,
+) -> list[GpuCapability]:
+    devices = []
+    try:
+        detected = detect_nvidia_gpus(nvidia_smi)
+    except TranscodeError:
+        detected = {}
+    if detected:
+        devices.extend(validate_configured_gpus(
+            [gpu for gpu in configured if gpu.backend == "nvenc"], detected, None,
+        ))
+    next_index = max(detected, default=-1) + 1
+    for offset, (backend, model) in enumerate(detect_windows_gpu_models().items()):
+        def normalized(name: str) -> str:
+            return re.sub(r"[^a-z0-9]", "", name.casefold()).removeprefix("amd").removeprefix("intel")
+
+        entries = [gpu for gpu in configured if gpu.backend == backend]
+        actual = normalized(model)
+        exact = [gpu for gpu in entries if normalized(gpu.name) == actual]
+        partial = [gpu for gpu in entries if normalized(gpu.name) in actual]
+        matches = exact or partial
+        known = matches[0] if len(matches) == 1 else None
+        devices.append(GpuCapability(
+            next_index + offset, model, known.encoder_engines if known else 1,
+            known.encode if known else frozenset(), known.decode if known else GPU_DECODE_CODECS,
+            backend=backend,
+        ))
+    return devices
+
+
+def load_encoding_gpu_config(path: Path) -> list[GpuCapability]:
+    configured = load_gpu_config(path)
+    if path == APP_GPU_CONFIG_PATH.resolve() and path != INSTALL_GPU_CONFIG_PATH.resolve():
+        names = {(gpu.backend, gpu.name.casefold()) for gpu in configured}
+        configured.extend(
+            gpu for gpu in load_gpu_config(INSTALL_GPU_CONFIG_PATH)
+            if gpu.backend != "nvenc" and (gpu.backend, gpu.name.casefold()) not in names
+        )
+    return configured
+
+
+def probe_encoder(ffmpeg: str, gpu: GpuCapability, codec: str) -> bool:
+    """Encode three frames on the actual backend before accepting it."""
+    name = encoder_name(gpu, codec)
+    command = [ffmpeg, "-hide_banner", "-nostdin", "-v", "error"]
+    command += encoding_device_args(gpu, False)
+    command += ["-f", "lavfi", "-i", "color=c=black:s=512x512:r=30",
+                "-frames:v", "3", "-an", "-c:v", name]
+    if gpu.backend == "nvenc":
+        command += ["-gpu", str(gpu.index)]
+    if gpu.backend == "qsv":
+        command += ["-vf", "format=nv12,hwupload=extra_hw_frames=32"]
+    elif gpu.backend == "amf":
+        command += ["-vf", "format=nv12", "-quality", "quality",
+                    "-rc", "qvbr", "-qvbr_quality_level", "23"]
+    command += ["-f", "null", os.devnull]
+    try:
+        result = run_captured_text(command, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        warn(f"{gpu.name} / {name} 试编码失败：{exc}")
+        return False
+    if result.returncode:
+        warn(f"{gpu.name} / {name} 试编码失败：{error_tail(result.stderr, 4)}")
+    return result.returncode == 0
+
+
+def prepare_encoding_devices(
+    ffmpeg: str, devices: Sequence[GpuCapability], codec: str, backend: str,
+    software_fallback: bool, controller: ProcessController,
+) -> list[GpuCapability]:
+    ready = []
+    for gpu in devices:
+        if controller.cancelled:
+            raise TranscodeError("编码环境检查已取消")
+        if backend != "auto" and gpu.backend != backend:
+            continue
+        supported = frozenset(
+            candidate for candidate in (codec, "av1" if codec == "hevc" else "hevc")
+            if not controller.cancelled and probe_encoder(ffmpeg, gpu, candidate)
+        )
+        if codec in supported:
+            ready.append(replace(gpu, encode=supported))
+    if not controller.cancelled and (backend == "cpu" or software_fallback):
+        available = available_ffmpeg_encoders(ffmpeg)
+        supported = frozenset(
+            name for name, encoder in CPU_ENCODERS.items()
+            if encoder in available
+        )
+        if codec in supported:
+            ready.append(GpuCapability(-1, "CPU", 1, supported, frozenset(),
+                                       backend="cpu"))
+    if controller.cancelled:
+        raise TranscodeError("编码环境检查已取消")
+    if not ready:
+        raise TranscodeError(f"没有可用的 {codec.upper()} 编码后端，请检查 FFmpeg、显卡驱动或回退设置")
+    if backend != "cpu" and all(gpu.backend == "cpu" for gpu in ready):
+        warn(f"没有通过 {codec.upper()} 试编码的硬件，改用 {CPU_ENCODERS[codec]} CPU 编码")
+    return ready
+
+
+def available_ffmpeg_encoders(ffmpeg: str) -> set[str]:
+    try:
+        result = run_captured_text([ffmpeg, "-hide_banner", "-encoders"], timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise TranscodeError(f"无法读取 FFmpeg 编码器列表：{exc}") from exc
+    return set(re.findall(r"^\s*V[.A-Z]{5}\s+(\S+)", result.stdout, re.MULTILINE))
 
 
 def create_slots(
@@ -1525,6 +1675,7 @@ def create_slots(
     hyperthread_extra: int = 1,
 ) -> list[EncoderSlot]:
     eligible = [gpu for gpu in gpus if gpu.can_encode(codec)]
+    eligible = [gpu for gpu in eligible if gpu.backend != "cpu"] or eligible
     if not eligible:
         details = "; ".join(
             f"GPU {gpu.index} {gpu.name}: {','.join(sorted(gpu.encode)) or '无'}" for gpu in gpus
@@ -1533,7 +1684,7 @@ def create_slots(
     slots: list[EncoderSlot] = []
     for gpu in eligible:
         slot_count = gpu.encoder_engines
-        if hyperthread_enabled:
+        if hyperthread_enabled and gpu.backend != "cpu":
             if hyperthread_mode == "multiplier":
                 slot_count *= 2
             else:
@@ -1676,6 +1827,54 @@ def effective_rate_limit(task: VideoTask, settings: EncodeSettings) -> tuple[int
     return maxrate, settings.bufsize or maxrate
 
 
+def d3d11_device_args(gpu: GpuCapability) -> list[str]:
+    vendor = {"amf": "0x1002", "qsv": "0x8086"}[gpu.backend]
+    return ["-init_hw_device", f"d3d11va=cf_d3d:,vendor_id={vendor}"]
+
+
+def encoding_device_args(gpu: GpuCapability, hardware_decode: bool) -> list[str]:
+    if gpu.backend == "nvenc" and hardware_decode:
+        return ["-hwaccel", "cuda", "-hwaccel_device", str(gpu.index),
+                "-hwaccel_output_format", "cuda"]
+    if gpu.backend == "qsv":
+        args = d3d11_device_args(gpu) + ["-init_hw_device", "qsv=cf_qsv@cf_d3d",
+                                         "-filter_hw_device", "cf_qsv"]
+    elif gpu.backend == "amf" and hardware_decode:
+        args = d3d11_device_args(gpu)
+    else:
+        return []
+    if hardware_decode:
+        args += ["-hwaccel", "d3d11va", "-hwaccel_device", "cf_d3d"]
+    return args
+
+
+def backend_quality_args(gpu: GpuCapability, settings: EncodeSettings) -> list[str]:
+    quality = str(max(1, round(settings.cq)))
+    speed = int(settings.preset.removeprefix("p"))
+    if gpu.backend == "amf":
+        preset = "speed" if speed <= 2 else "balanced" if speed < 6 else "quality"
+        return ["-quality", preset, "-rc", "qvbr", "-qvbr_quality_level", quality]
+    if gpu.backend == "qsv":
+        preset = ("veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow")[speed - 1]
+        args = ["-preset", preset, "-global_quality", quality]
+        if settings.maxrate is not None:
+            args += ["-look_ahead", "1"] if settings.codec == "hevc" else []
+            args += ["-b:v", format_bitrate(max(1, settings.maxrate * 3 // 4))]
+        return args
+    if gpu.backend == "cpu":
+        if settings.codec == "hevc":
+            preset = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow")[speed - 1]
+        else:
+            preset = str(13 - speed)
+        return ["-preset", preset, "-crf", quality]
+    return [
+        "-gpu", str(gpu.index), "-preset", settings.preset, "-tune", "hq",
+        "-rc", "vbr", "-b:v", "0", "-cq", f"{settings.cq:g}",
+        "-multipass", settings.multipass, "-rc-lookahead", str(settings.lookahead),
+        "-temporal-aq", "1", "-bf", "4", "-b_ref_mode", "middle",
+    ]
+
+
 def build_ffmpeg_command(
     task: VideoTask,
     gpu: GpuCapability,
@@ -1690,12 +1889,7 @@ def build_ffmpeg_command(
         if settings.overwrite or force_overwrite or task.overwrite_existing
         else "-n"
     )
-    if hardware_decode:
-        command += [
-            "-hwaccel", "cuda",
-            "-hwaccel_device", str(gpu.index),
-            "-hwaccel_output_format", "cuda",
-        ]
+    command += encoding_device_args(gpu, hardware_decode)
     if task.clip_start is not None:
         command += ["-ss", f"{task.clip_start:.6f}"]
     command += ["-i", str(task.source)]
@@ -1706,12 +1900,19 @@ def build_ffmpeg_command(
         command += ["-map", "0:s?"]
     command += ["-map_metadata", "0", "-map_chapters", "0"]
 
+    filters = []
     if settings.resolution:
         width, height = settings.resolution
-        if hardware_decode:
-            command += ["-vf", f"scale_cuda={width}:{height}"]
+        if hardware_decode and gpu.backend == "nvenc":
+            filters.append(f"scale_cuda={width}:{height}")
         else:
-            command += ["-vf", f"scale={width}:{height}:flags=lanczos"]
+            filters.append(f"scale={width}:{height}:flags=lanczos")
+    if gpu.backend == "amf":
+        filters.append("format=nv12")
+    elif gpu.backend == "qsv":
+        filters += ["format=nv12", "hwupload=extra_hw_frames=32"]
+    if filters:
+        command += ["-vf", ",".join(filters)]
 
     target_fps = settings.fps_value or task.info.fps
     if settings.fps_text:
@@ -1719,20 +1920,7 @@ def build_ffmpeg_command(
     else:
         command += ["-fps_mode", "passthrough"]
 
-    command += [
-        "-c:v", f"{settings.codec}_nvenc",
-        "-gpu", str(gpu.index),
-        "-preset", settings.preset,
-        "-tune", "hq",
-        "-rc", "vbr",
-        "-b:v", "0",
-        "-cq", f"{settings.cq:g}",
-        "-multipass", settings.multipass,
-        "-rc-lookahead", str(settings.lookahead),
-        "-temporal-aq", "1",
-        "-bf", "4",
-        "-b_ref_mode", "middle",
-    ]
+    command += ["-c:v", encoder_name(gpu, settings.codec), *backend_quality_args(gpu, settings)]
     if task.output.suffix.lower() == ".mp4" and settings.codec == "hevc":
         command += ["-tag:v", "hvc1"]
     maxrate, bufsize = effective_rate_limit(task, settings)
@@ -1971,7 +2159,7 @@ def build_compression_report(
     else:
         parameter_lines = ["输出参数：多种（本报告覆盖合并队列的多个请求）"]
     lines = [
-        "NVENC 视频压制报告",
+        "视频压制报告",
         "=" * 72,
         f"开始时间：{started_at:%Y-%m-%d %H:%M:%S}",
         f"结束时间：{finished_at:%Y-%m-%d %H:%M:%S}",
@@ -2467,20 +2655,21 @@ def encode_task(
         )
         return task, False, detail
     hardware_decode = slot.gpu.can_decode(task.info.codec)
-    label = f"GPU{slot.gpu.index}/E{slot.slot_id} {task.label}"
+    device_label = "CPU" if slot.gpu.backend == "cpu" else f"GPU{slot.gpu.index}"
+    label = f"{device_label}/E{slot.slot_id} {task.label}"
     try:
         source_timestamps = capture_file_timestamps(task.source)
     except OSError as exc:
         source_timestamps = None
         warn(f"{label}：无法读取源文件时间戳：{exc}")
-    if not hardware_decode:
+    if not hardware_decode and slot.gpu.backend != "cpu":
         warn(
             f"{label}：GPU 不支持 {task.info.codec.upper()} 硬件解码；"
-            "将使用 CPU 解码，但输出仍由 NVENC 编码"
+            f"将由 CPU 解码、{slot.gpu.backend_name} 编码"
         )
     say(
         f"[开始] {label} -> {task.output.name} | "
-        f"{'GPU' if hardware_decode else 'CPU'} 解码 | CPU {','.join(map(str, slot.cpu_ids))}"
+            f"{'GPU' if hardware_decode else 'CPU'} 解码 | {slot.gpu.backend_name} 编码 | CPU {','.join(map(str, slot.cpu_ids))}"
     )
     total_frames = task_total_frames(task, settings)
     width, height, target_fps = task_output_geometry(task, settings)
@@ -2536,42 +2725,41 @@ def encode_task(
             finished=bool(metrics.get("finished")),
         )
 
-    command = build_ffmpeg_command(task, slot.gpu, settings, ffmpeg, hardware_decode)
-    code, stderr_text = run_ffmpeg(
-        command,
-        label,
-        slot.cpu_ids,
-        affinity_enabled,
-        controller,
-        progress_handler,
-        task_key,
-    )
-    if (
-        code != 0
-        and hardware_decode
-        and software_fallback
-        and not controller.cancelled
-        and not controller.task_cancelled(task_key)
-    ):
-        warn(f"{label}：硬件解码路径失败，自动改用 CPU 解码重试")
-        try:
-            task.output.unlink(missing_ok=True)
-        except OSError:
-            pass
-        retry = build_ffmpeg_command(
-            task, slot.gpu, settings, ffmpeg, hardware_decode=False, force_overwrite=True
+    candidates = [slot.gpu]
+    if slot.gpu.backend != "cpu":
+        candidates.extend(
+            gpu for gpu in validation_gpus
+            if gpu.index != slot.gpu.index and gpu.can_encode(settings.codec)
+            and (gpu.backend != "cpu" or software_fallback)
         )
+    protected_output = task.output.exists() and not (settings.overwrite or task.overwrite_existing)
+    attempts = [
+        (gpu, decode)
+        for gpu in candidates
+        for decode in ((True, False) if gpu.can_decode(task.info.codec) and software_fallback
+                       else (gpu.can_decode(task.info.codec),))
+    ]
+    code, stderr_text = 130, ""
+    for attempt, (gpu, decode) in enumerate(attempts):
+        if controller.cancelled or controller.task_cancelled(task_key):
+            break
+        if attempt:
+            if protected_output:
+                break
+            warn(f"{label}：切换到 {gpu.name} / {gpu.backend_name}，使用{'硬件' if decode else 'CPU'}解码重试")
+            emit_event("task_retry", slot_id=slot.slot_id, filename=task.label,
+                       backend=gpu.backend_name, device=gpu.name)
+        command = build_ffmpeg_command(task, gpu, settings, ffmpeg, decode, force_overwrite=bool(attempt))
         code, stderr_text = run_ffmpeg(
-            retry,
-            label,
-            slot.cpu_ids,
-            affinity_enabled,
-            controller,
-            progress_handler,
-            task_key,
+            command, label, slot.cpu_ids, affinity_enabled, controller, progress_handler, task_key,
         )
+        if code == 0:
+            slot = replace(slot, gpu=gpu)
+            hardware_decode = decode
+            break
     if controller.cancelled or controller.task_cancelled(task_key):
-        remove_partial_output(task)
+        if not protected_output:
+            remove_partial_output(task)
         detail = "批处理已取消" if controller.cancelled else "任务已取消 / 停止"
         say(f"[取消] {label}：{detail}")
         completed_now, queue_now = updated_totals(None)
@@ -2631,7 +2819,10 @@ def encode_task(
             output=str(task.output),
             filename=task.label,
         )
-        say(f"[校验] {label}：正在使用 GPU / NVDEC 完整解码最终视频流")
+        say(f"[校验] {label}：正在完整解码最终视频流（编码后端：{slot.gpu.backend_name}）")
+        verification_devices = (slot.gpu, *(
+            gpu for gpu in validation_gpus if gpu.index != slot.gpu.index and gpu.backend != "cpu"
+        ))
         valid_output, validation_detail = validate_existing_output(
             task.output,
             task.info,
@@ -2642,7 +2833,7 @@ def encode_task(
             settings.fps_value,
             controller,
             None if task.is_clip else task.source,
-            validation_gpus or (slot.gpu,),
+            verification_devices,
             task_key,
         )
         retained_output = False
@@ -2673,7 +2864,8 @@ def encode_task(
         if not valid_output:
             if not retained_output:
                 remove_partial_output(task)
-            detail = f"编码完成，但最终输出未通过 GPU 校验：{validation_detail}"
+            method = "CPU" if slot.gpu.backend == "cpu" else "GPU"
+            detail = f"编码完成，但最终输出未通过 {method} 校验：{validation_detail}"
             detail += "；用户选择保留输出（校验未通过）" if retained_output else "；已删除未通过校验的输出"
             say(f"[失败] {label}\n{detail}")
             completed_now, queue_now = updated_totals("failed")
@@ -2782,23 +2974,15 @@ def run_slot(
 
 
 def doctor(ffmpeg: str, ffprobe: str, nvidia_smi: str, gpus: Sequence[GpuCapability]) -> None:
-    for executable, label in ((ffmpeg, "ffmpeg"), (ffprobe, "ffprobe"), (nvidia_smi, "nvidia-smi")):
+    for executable, label in ((ffmpeg, "ffmpeg"), (ffprobe, "ffprobe")):
         if shutil.which(executable) is None and not Path(executable).is_file():
             raise TranscodeError(f"找不到 {label}：{executable}")
-    detected = detect_nvidia_gpus(nvidia_smi)
-    usable = validate_configured_gpus(gpus, detected, None)
-    say("环境检查通过：")
-    for gpu in usable:
-        say(
-            f"  GPU {gpu.index}: {gpu.name} | 编码={','.join(sorted(gpu.encode)) or '无'} "
-            f"| 解码={','.join(sorted(gpu.decode)) or '无'} | 并行槽={gpu.encoder_engines}"
-        )
-    for codec in ("hevc", "av1"):
-        try:
-            verify_ffmpeg_encoder(ffmpeg, codec)
-            say(f"  FFmpeg: {codec}_nvenc 可用")
-        except TranscodeError as exc:
-            warn(str(exc))
+    for gpu in discover_encoding_devices(gpus, nvidia_smi):
+        tested = [codec for codec in CPU_ENCODERS if probe_encoder(ffmpeg, gpu, codec)]
+        say(f"  GPU {gpu.index}: {gpu.name} / {gpu.backend_name} | 试编码={','.join(tested) or '无'} "
+            f"| 并行槽={gpu.encoder_engines}")
+    available = available_ffmpeg_encoders(ffmpeg)
+    say("  CPU 编码器：" + (", ".join(name for name in CPU_ENCODERS.values() if name in available) or "无"))
 
 
 class DetailedHelpFormatter(
@@ -2811,7 +2995,7 @@ class DetailedHelpFormatter(
 def build_parser() -> argparse.ArgumentParser:
     script_dir = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(
-        description="""按 GPU 编解码能力和 NVENC 编码核心数量，并行压制 HEVC/AV1 视频。
+        description="""使用 NVIDIA NVENC、AMD AMF、Intel Quick Sync 或 CPU 并行压制 HEVC/AV1 视频。
 
 码率模式：NVENC CQ-VBR（类似 CRF）
   * 使用 -rc vbr -cq N -b:v 0，不设置目标平均码率，也不设置最低码率。
@@ -2845,7 +3029,7 @@ def build_parser() -> argparse.ArgumentParser:
 输出与覆盖：
   输出保留输入文件名，不再添加 _hevc/_av1；扩展名由 --container 决定。若输出会与源
   文件成为同一路径，则自动写入源目录下的 compressed 子目录，绝不原地覆盖源文件。
-  已有输出会先比较编码、分辨率、帧率和时长，再用 NVIDIA GPU / NVDEC 完整解码视频流：
+  已有输出会先比较编码、分辨率、帧率和时长，再用可用设备完整解码视频流：
   检查通过才跳过；损坏、无法硬件解码或时长不一致时自动覆盖重做。每次编码结束后还会对
   最终输出执行同样的 GPU 校验，校验失败的文件不会报告成功。--overwrite 只跳过已有输出
   预检，不会跳过编码后的最终校验。校验绝不回退到 CPU 软件视频解码。
@@ -2905,6 +3089,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="GPU 编码/解码能力与编码核心数量 JSON",
     )
     parser.add_argument("--gpu", type=int, action="append", help="仅使用此 GPU index；可重复传入")
+    parser.add_argument(
+        "--backend", choices=("auto", *BACKENDS, "cpu"), default="auto",
+        help="自动使用可用硬件，或选择 NVENC / AMF / Quick Sync / CPU",
+    )
     parser.add_argument("--output-dir", type=Path, help="统一输出目录；不传则与各输入同目录")
     parser.add_argument(
         "--container", choices=("mkv", "mp4"), default="mp4",
@@ -2919,7 +3107,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-software-fallback", action="store_true",
-        help="声明支持的硬件解码实际失败时，不自动切换 CPU 解码重试",
+        help="禁止硬件解码失败后切换 CPU 解码，并禁用自动 CPU 编码回退",
     )
     parser.add_argument(
         "--no-best-output", action="store_true",
@@ -2946,7 +3134,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--debug-progress", action="store_true",
         help="GUI 调试：即使不足四个活动槽也强制显示 E0-E3 进度卡",
     )
-    parser.add_argument("--doctor", action="store_true", help="仅检查 FFmpeg、NVIDIA GPU 和能力配置")
+    parser.add_argument("--doctor", action="store_true", help="检测 FFmpeg、编码设备与实际试编码能力")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg 可执行文件名或路径")
     parser.add_argument("--ffprobe", default="ffprobe", help="ffprobe 可执行文件名或路径")
     parser.add_argument("--nvidia-smi", default="nvidia-smi", help="nvidia-smi 可执行文件名或路径")
@@ -3037,11 +3225,19 @@ def plan_cli_job(
         explicit_ffmpeg=option_present("--ffmpeg"),
         explicit_ffprobe=option_present("--ffprobe"),
     )
-    verify_ffmpeg_encoder(args.ffmpeg, codec)
-    gpus = load_gpu_config(args.gpu_config.resolve())
-    detected = detect_nvidia_gpus(args.nvidia_smi)
-    selected = set(args.gpu) if args.gpu is not None else None
-    usable_gpus = validate_configured_gpus(gpus, detected, selected)
+    gpus = load_encoding_gpu_config(args.gpu_config.resolve())
+    devices = [] if args.backend == "cpu" else discover_encoding_devices(gpus, args.nvidia_smi)
+    if args.gpu is not None:
+        selected = set(args.gpu)
+        devices = [gpu for gpu in devices if gpu.index in selected
+                   and args.backend in {"auto", gpu.backend}]
+        missing = selected - {gpu.index for gpu in devices}
+        if missing:
+            raise TranscodeError(f"指定的 GPU 不可用：{sorted(missing)}")
+    usable_gpus = prepare_encoding_devices(
+        args.ffmpeg, devices, codec, args.backend, not args.no_software_fallback, controller,
+    )
+    verification_devices = [gpu for gpu in usable_gpus if gpu.backend != "cpu"] or usable_gpus
 
     output_dir = args.output_dir.expanduser().resolve() if args.output_dir else None
     fps_text, fps_value = args.fps if args.fps else (None, None)
@@ -3074,7 +3270,7 @@ def plan_cli_job(
             controller,
             settings.resolution,
             settings.fps_value,
-            usable_gpus,
+            verification_devices,
             args.hlm_job,
         )
     else:
@@ -3090,7 +3286,7 @@ def plan_cli_job(
             controller,
             settings.resolution,
             settings.fps_value,
-            usable_gpus,
+            verification_devices,
         )
     skipped_tasks = [task for task in all_tasks if task.skip_reason]
     tasks = [task for task in all_tasks if not task.skip_reason]
@@ -3154,7 +3350,7 @@ def main(
             signal.signal(handled_signal, handle_cancel_signal)
     try:
         if args.doctor:
-            gpus = load_gpu_config(args.gpu_config.resolve())
+            gpus = load_encoding_gpu_config(args.gpu_config.resolve())
             args.ffmpeg, args.ffprobe = resolve_ffmpeg_toolchain(
                 args.ffmpeg,
                 args.ffprobe,
@@ -3228,18 +3424,18 @@ def main(
 
         say(
             f"计划：编码 {len(tasks)} 个，跳过 {len(skipped_tasks)} 个，"
-            f"{len(active_slots)}/{len(slots)} 个并行 NVENC 槽，"
+            f"{len(active_slots)}/{len(slots)} 个并行编码槽，"
             f"{codec.upper()} CQ-VBR CQ={args.cq:g}，目标/最低码率未设置"
         )
         for slot in active_slots:
             queue_work = sum(task_equivalent_frames(task, settings) for task in slot.tasks)
             say(
-                f"  E{slot.slot_id} | GPU {slot.gpu.index} 编码核心 {slot.engine + 1} | "
+                f"  E{slot.slot_id} | {slot.gpu.name} / {slot.gpu.backend_name} {slot.engine + 1} | "
                 f"CPU {','.join(map(str, slot.cpu_ids))} | {len(slot.tasks)} 个任务 | "
                 f"1080p 等效 {queue_work:,.0f} 帧"
             )
             for task in slot.tasks:
-                decode_mode = "GPU" if slot.gpu.can_decode(task.info.codec) else "CPU（将警告）"
+                decode_mode = "GPU" if slot.gpu.can_decode(task.info.codec) else "CPU"
                 maxrate, _ = effective_rate_limit(task, settings)
                 source_rate = format_bitrate(task.info.bitrate) if task.info.bitrate else "未知"
                 rate_limit = format_bitrate(maxrate) if maxrate else "无限制"
@@ -4651,8 +4847,8 @@ class LiveScheduler:
         hyperthread_mode: str = "multiplier",
         hyperthread_extra: int = 1,
     ) -> bool:
-        if codec in self.slots_by_codec:
-            return False
+        existing = self.slots_by_codec.setdefault(codec, [])
+        known_devices = {(slot.gpu.backend, slot.gpu.index) for slot in existing}
         new_slots = create_slots(
             gpus,
             codec,
@@ -4660,10 +4856,13 @@ class LiveScheduler:
             hyperthread_mode,
             hyperthread_extra,
         )
+        new_slots = [slot for slot in new_slots if (slot.gpu.backend, slot.gpu.index) not in known_devices]
+        if not new_slots:
+            return False
         for slot in new_slots:
             slot.slot_id = self._next_slot_id
             self._next_slot_id += 1
-        self.slots_by_codec[codec] = new_slots
+        existing.extend(new_slots)
         self.slots.extend(new_slots)
         self._reassign_cpu_ids_locked()
         return True
@@ -4686,6 +4885,7 @@ class LiveScheduler:
             {
                 "slot_id": slot.slot_id,
                 "gpu_index": slot.gpu.index,
+                "backend": slot.gpu.backend_name,
                 "engine": slot.engine,
                 "cpu_ids": list(slot.cpu_ids),
                 "codec": slot.codec,
@@ -4714,7 +4914,8 @@ class LiveScheduler:
             str(getattr(args, "hyperthread_mode", "multiplier")),
             int(getattr(args, "hyperthread_extra", 1)),
         )
-        codec_slots = self.slots_by_codec[plan.codec]
+        codec_slots = [slot for slot in self.slots_by_codec[plan.codec]
+                       if self._slot_matches_devices(slot, plan.usable_gpus, plan.codec)]
         loads: dict[int, float] = {slot.slot_id: 0.0 for slot in codec_slots}
         for item in self.waiting:
             if item.settings.codec == plan.codec and item.preferred_slot in loads:
@@ -4820,9 +5021,20 @@ class LiveScheduler:
             self._append_request_locked(plan, args, request.fresh)
         self.wakeup.set()
 
+    @staticmethod
+    def _slot_matches_devices(slot: EncoderSlot, devices: Sequence[GpuCapability], codec: str) -> bool:
+        if slot.gpu.backend == "cpu" and any(gpu.backend != "cpu" and gpu.can_encode(codec) for gpu in devices):
+            return False
+        return any(gpu.index == slot.gpu.index and gpu.backend == slot.gpu.backend
+                   and gpu.can_encode(codec) for gpu in devices)
+
     def _take_next_locked(self, slot: EncoderSlot) -> PendingTaskItem | None:
         for index, item in enumerate(self.waiting):
-            if slot.codec == item.settings.codec:
+            if slot.codec == item.settings.codec and (
+                not item.validation_gpus or self._slot_matches_devices(
+                    slot, item.validation_gpus, item.settings.codec
+                )
+            ):
                 self.waiting.pop(index)
                 self.waiting_keys.discard(str(item.task.output))
                 return item
@@ -5107,6 +5319,7 @@ DEFAULT_PREFERENCES: dict[str, object] = {
     "encoder_hyperthread_extra": 1,
     "prefer_smaller_output": True,
     "non_strict_validation": True,
+    "encoding_backend": "auto",
     "window_width": 1180,
     "window_height": 900,
     "window_maximized": False,
@@ -5805,6 +6018,20 @@ class SettingsDialog(QDialog):
         self.non_strict_check.setChecked(host.non_strict_validation)
         self.non_strict_check.setToolTip("显示期望值、实际值及校验失败原因；保留文件仍标记校验未通过。应用于之后启动的任务。")
         general_layout.addWidget(self.non_strict_check)
+        backend_row = QHBoxLayout()
+        backend_row.addWidget(QLabel("编码后端"))
+        self.backend_combo = QComboBox()
+        self.backend_combo.setMinimumHeight(self.backend_combo.fontMetrics().height() + 12)
+        for value, label in (
+            ("auto", "自动"), ("nvenc", "NVIDIA NVENC"), ("amf", "AMD AMF"),
+            ("qsv", "Intel Quick Sync"), ("cpu", "CPU"),
+        ):
+            self.backend_combo.addItem(label, value)
+        self.backend_combo.setCurrentIndex(max(0, self.backend_combo.findData(host.encoding_backend)))
+        self.backend_combo.setToolTip("自动模式使用通过试编码的硬件，必要时回退到 CPU。")
+        backend_row.addWidget(self.backend_combo, 1)
+        general_layout.addLayout(backend_row)
+        general_layout.addSpacing(8)
         layout.addWidget(general_panel)
 
         encoder_panel = QFrame()
@@ -5947,6 +6174,7 @@ class SettingsDialog(QDialog):
 
     def _restore_defaults(self) -> None:
         self.non_strict_check.setChecked(bool(DEFAULT_PREFERENCES["non_strict_validation"]))
+        self.backend_combo.setCurrentIndex(self.backend_combo.findData("auto"))
         self.best_output_check.setChecked(bool(DEFAULT_PREFERENCES["prefer_smaller_output"]))
         self.debug_check.setChecked(bool(DEFAULT_PREFERENCES["debug_progress"]))
         self.update_check.setChecked(bool(DEFAULT_PREFERENCES["check_update_on_startup"]))
@@ -6421,6 +6649,8 @@ class CodecFoundryWindow(QMainWindow):
         )
         self.prefer_smaller_output = bool(self.preferences["prefer_smaller_output"])
         self.non_strict_validation = bool(self.preferences["non_strict_validation"])
+        backend = self.preferences["encoding_backend"]
+        self.encoding_backend = backend if backend in ("auto", *BACKENDS, "cpu") else "auto"
         self._validation_reviews: deque = deque()
         self._validation_review_active = False
         self.cq_values = {
@@ -6553,7 +6783,7 @@ class CodecFoundryWindow(QMainWindow):
         brand = QLabel(APP_NAME)
         brand.setObjectName("brand")
         brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        tagline = QLabel("NVIDIA GPU HEVC / AV1 · 多编码核心调度 · CQ-VBR")
+        tagline = QLabel("HEVC / AV1 · NVIDIA / AMD / Intel / CPU")
         tagline.setObjectName("tagline")
         tagline.setAlignment(Qt.AlignmentFlag.AlignCenter)
         tagline.setMinimumHeight(29)
@@ -6670,6 +6900,7 @@ class CodecFoundryWindow(QMainWindow):
             "encoder_hyperthread_extra": self.encoder_hyperthread_extra,
             "prefer_smaller_output": self.prefer_smaller_output,
             "non_strict_validation": self.non_strict_validation,
+            "encoding_backend": self.encoding_backend,
             "window_width": max(900, normal_size.width()),
             "window_height": max(680, normal_size.height()),
             "window_maximized": self.isMaximized(),
@@ -7322,6 +7553,7 @@ class CodecFoundryWindow(QMainWindow):
         self.encoder_hyperthread_extra = dialog.hyperthread_extra_spin.value()
         self.prefer_smaller_output = dialog.best_output_check.isChecked()
         self.non_strict_validation = dialog.non_strict_check.isChecked()
+        self.encoding_backend = dialog.backend_combo.currentData()
         self.logging_enabled = dialog.logging_check.isChecked()
         self.log_max_entries = dialog.max_entries_spin.value()
         self.log_max_size_mb = dialog.max_size_spin.value()
@@ -7458,6 +7690,8 @@ class CodecFoundryWindow(QMainWindow):
             args.append("--no-cpu-affinity")
         if not self.prefer_smaller_output:
             args.append("--no-best-output")
+        if self.encoding_backend != "auto":
+            args.extend(["--backend", self.encoding_backend])
         if self.non_strict_validation:
             args.append("--non-strict-validation")
         if self.encoder_hyperthread_enabled:
@@ -8348,12 +8582,12 @@ class CodecFoundryWindow(QMainWindow):
             change = output_size - input_size
             ratio = (input_size - output_size) / input_size * 100 if input_size else 0.0
             if payload.get("kept_source"):
-                after_text = f"编码结果更大，保留原文件 · {format_file_size(output_size)} · GPU 校验通过"
+                after_text = f"编码结果更大，保留原文件 · {format_file_size(output_size)} · 完整校验通过"
             else:
                 arrow = "↓" if change <= 0 else "↑"
                 after_text = (
                     f"压制后 {format_file_size(output_size)} · {arrow} "
-                    f"{format_file_size(abs(change))} · 压缩率 {ratio:.2f}% · GPU 校验通过"
+                    f"{format_file_size(abs(change))} · 压缩率 {ratio:.2f}% · 完整校验通过"
                 )
             widgets["after"].setText(after_text)
             widgets["after"].setStyleSheet(f"color: {COLOR_DONE if change <= 0 else COLOR_FAILED};")
@@ -8554,7 +8788,7 @@ class CodecFoundryWindow(QMainWindow):
                 if widgets:
                     widgets["title"].setText(
                         f"E{slot_id} · GPU {slot_plan.get('gpu_index', '?')} / "
-                        f"NVENC {int(slot_plan.get('engine') or 0) + 1}"
+                        f"{slot_plan.get('backend', 'NVENC')} {int(slot_plan.get('engine') or 0) + 1}"
                     )
             return
         if event_type == "plan":
@@ -8630,7 +8864,7 @@ class CodecFoundryWindow(QMainWindow):
                 if widgets:
                     widgets["title"].setText(
                         f"E{slot_id} · GPU {slot_plan.get('gpu_index', '?')} / "
-                        f"NVENC {int(slot_plan.get('engine') or 0) + 1}"
+                        f"{slot_plan.get('backend', 'NVENC')} {int(slot_plan.get('engine') or 0) + 1}"
                     )
                     widgets["queue_text"].setText(
                         f"队列 0/{state['queue_total']} · 0.0% · ETA --"
@@ -8733,9 +8967,14 @@ class CodecFoundryWindow(QMainWindow):
             self._update_slot_queue(slot_id)
             self._update_overall_progress()
             return
+        if event_type == "task_retry":
+            backend = str(payload.get("backend") or "")
+            device = str(payload.get("device") or "")
+            widgets["current_text"].setText(f"正在重试 · {device} / {backend}")
+            return
         if event_type == "task_verification_start":
             widgets["current"].setValue(1000)
-            widgets["current_text"].setText("编码完成 · GPU / NVDEC 全量解码校验中…")
+            widgets["current_text"].setText("编码完成 · 全量解码校验中…")
             task_key = str(payload.get("output") or payload.get("source") or "")
             self._update_task_card(task_key, "verifying", slot_id, payload)
             self._set_status(f"GPU 校验最终输出 · {payload.get('filename', '')}")
@@ -8965,7 +9204,7 @@ class CodecFoundryWindow(QMainWindow):
         else:
             if self.total_equivalent_frames > 0:
                 self.overall_progress.setValue(1000)
-                self.overall_detail.setText("总进度 100.0% · 全部输出均已通过 GPU 校验")
+                self.overall_detail.setText("总进度 100.0% · 全部输出均已通过完整校验")
             else:
                 self._reset_overall_progress("无需编码 · 已有输出均验证有效")
             suffix = f" · 报告：{self.report_path}" if self.report_path else ""
@@ -9065,7 +9304,7 @@ class CodecFoundryWindow(QMainWindow):
         elif code == 0:
             if self.total_equivalent_frames > 0:
                 self.overall_progress.setValue(1000)
-                self.overall_detail.setText("总进度 100.0% · 全部输出均已通过 GPU 校验")
+                self.overall_detail.setText("总进度 100.0% · 全部输出均已通过完整校验")
             else:
                 self._reset_overall_progress("无需编码 · 已有输出均验证有效")
             suffix = f" · 报告：{self.report_path}" if self.report_path else ""
@@ -9119,7 +9358,7 @@ class CodecFoundryWindow(QMainWindow):
         title = QLabel(APP_NAME)
         title.setObjectName("brand")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        subtitle = QLabel("NVIDIA VIDEO TRANSCODING WORKBENCH")
+        subtitle = QLabel("VIDEO TRANSCODING WORKBENCH")
         subtitle.setObjectName("hint")
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         divider = QFrame()
@@ -9363,6 +9602,10 @@ class CodecFoundryWindow(QMainWindow):
         if self.intake_queue is None:
             self._log("[单实例] 后台调度器未就绪，任务请求被丢弃")
             return
+        if self.encoding_backend != "auto" and not any(
+            arg == "--backend" or arg.startswith("--backend=") for arg in argv
+        ):
+            argv = [*argv, "--backend", self.encoding_backend]
         self.intake_queue.put(SchedulerRequest(argv, fresh=False))
         self._set_status("已接收外部任务，正在加入编码队列……")
 
