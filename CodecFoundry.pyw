@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CodecFoundry v1.5.0: single-file PySide6 video transcoder.
+"""CodecFoundry v1.5.1: single-file PySide6 video transcoder.
 
 The backend and desktop UI intentionally live in this one source file.  The GPU
 capability database remains external data: driver/runtime discovery tells us which
@@ -121,7 +121,7 @@ VIDEO_EXTENSIONS = {
     ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4",
     ".mpeg", ".mpg", ".mts", ".ts", ".webm", ".wmv",
 }
-CODECFOUNDRY_VERSION = "1.5.0"
+CODECFOUNDRY_VERSION = "1.5.1"
 PREFERENCES_FORMAT_VERSION = "1.3.7"
 MIN_PREFERENCES_FORMAT_VERSION = (1, 3, 7, 0)
 HEVC_TO_AV1_CQ_RATIO = 1.235
@@ -176,6 +176,10 @@ def kill_all_app_processes() -> None:
 
 class TranscodeError(RuntimeError):
     """An expected configuration, probing, or transcoding error."""
+
+
+class NoHardwareEncoder(TranscodeError):
+    """The request needs hardware and no enabled backend passed the probe."""
 
 
 class InputPlanningPaused(TranscodeError):
@@ -1627,7 +1631,7 @@ def probe_encoder(ffmpeg: str, gpu: GpuCapability, codec: str) -> bool:
 
 def prepare_encoding_devices(
     ffmpeg: str, devices: Sequence[GpuCapability], codec: str, backend: str,
-    software_fallback: bool, controller: ProcessController,
+    allow_cpu: bool, controller: ProcessController,
 ) -> list[GpuCapability]:
     ready = []
     for gpu in devices:
@@ -1641,7 +1645,8 @@ def prepare_encoding_devices(
         )
         if codec in supported:
             ready.append(replace(gpu, encode=supported))
-    if not controller.cancelled and (backend == "cpu" or software_fallback):
+    cpu_enabled = backend == "cpu" or allow_cpu
+    if not controller.cancelled and cpu_enabled:
         available = available_ffmpeg_encoders(ffmpeg)
         supported = frozenset(
             name for name, encoder in CPU_ENCODERS.items()
@@ -1653,7 +1658,12 @@ def prepare_encoding_devices(
     if controller.cancelled:
         raise TranscodeError("编码环境检查已取消")
     if not ready:
-        raise TranscodeError(f"没有可用的 {codec.upper()} 编码后端，请检查 FFmpeg、显卡驱动或回退设置")
+        if not cpu_enabled:
+            raise NoHardwareEncoder(
+                f"没有可用的 {codec.upper()} 硬件编码器。"
+                "可以在设置中开启「允许纯 CPU 编解码」后重试（命令行参数：--allow-cpu）。"
+            )
+        raise TranscodeError(f"没有可用的 {codec.upper()} 编码后端，请检查 FFmpeg 编码器与显卡驱动")
     if backend != "cpu" and all(gpu.backend == "cpu" for gpu in ready):
         warn(f"没有通过 {codec.upper()} 试编码的硬件，改用 {CPU_ENCODERS[codec]} CPU 编码")
     return ready
@@ -3093,6 +3103,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--backend", choices=("auto", *BACKENDS, "cpu"), default="auto",
         help="自动使用可用硬件，或选择 NVENC / AMF / Quick Sync / CPU",
     )
+    parser.add_argument("--disable-backend", choices=BACKENDS, action="append", default=[],
+                        help="禁用一个硬件编码后端，可重复指定")
+    parser.add_argument("--allow-cpu", action="store_true", help="允许回退到纯 CPU 编解码")
     parser.add_argument("--output-dir", type=Path, help="统一输出目录；不传则与各输入同目录")
     parser.add_argument(
         "--container", choices=("mkv", "mp4"), default="mp4",
@@ -3226,7 +3239,11 @@ def plan_cli_job(
         explicit_ffprobe=option_present("--ffprobe"),
     )
     gpus = load_encoding_gpu_config(args.gpu_config.resolve())
-    devices = [] if args.backend == "cpu" else discover_encoding_devices(gpus, args.nvidia_smi)
+    enabled = set(BACKENDS) - set(args.disable_backend)
+    devices = (
+        [gpu for gpu in discover_encoding_devices(gpus, args.nvidia_smi) if gpu.backend in enabled]
+        if enabled and args.backend != "cpu" else []
+    )
     if args.gpu is not None:
         selected = set(args.gpu)
         devices = [gpu for gpu in devices if gpu.index in selected
@@ -3235,7 +3252,7 @@ def plan_cli_job(
         if missing:
             raise TranscodeError(f"指定的 GPU 不可用：{sorted(missing)}")
     usable_gpus = prepare_encoding_devices(
-        args.ffmpeg, devices, codec, args.backend, not args.no_software_fallback, controller,
+        args.ffmpeg, devices, codec, args.backend, args.allow_cpu and not args.no_software_fallback, controller,
     )
     verification_devices = [gpu for gpu in usable_gpus if gpu.backend != "cpu"] or usable_gpus
 
@@ -5247,6 +5264,8 @@ class LiveScheduler:
                     say(f"错误：{message}")
                     emit_event("status", text=f"错误：{message}")
                     self._emit_request_failed_if_idle(message)
+                    if isinstance(exc, NoHardwareEncoder):
+                        emit_event("no_hardware_encoder", text=message.split("（命令行参数：", 1)[0])
             self.dispatch()
             if stop_now:
                 if self.pause_requested:
@@ -5319,7 +5338,8 @@ DEFAULT_PREFERENCES: dict[str, object] = {
     "encoder_hyperthread_extra": 1,
     "prefer_smaller_output": True,
     "non_strict_validation": True,
-    "encoding_backend": "auto",
+    "enabled_hw_backends": BACKENDS,
+    "allow_cpu_encoding": False,
     "window_width": 1180,
     "window_height": 900,
     "window_maximized": False,
@@ -5648,6 +5668,8 @@ def acquire_single_instance(app_argv: Sequence[str]) -> tuple[QLocalServer | Non
 def _cli_request_can_forward(argv: Sequence[str]) -> bool:
     """Only real job requests (HLM/video inputs) are forwarded to a GUI instance."""
     if any(flag in argv for flag in ("--version", "--help", "-h", "--doctor", "--dry-run")):
+        return False
+    if any(arg.partition("=")[0] in ("--backend", "--disable-backend", "--allow-cpu") for arg in argv):
         return False
     return "--hlm" in argv or any(not str(item).startswith("-") for item in argv)
 
@@ -6019,19 +6041,21 @@ class SettingsDialog(QDialog):
         self.non_strict_check.setToolTip("显示期望值、实际值及校验失败原因；保留文件仍标记校验未通过。应用于之后启动的任务。")
         general_layout.addWidget(self.non_strict_check)
         backend_row = QHBoxLayout()
-        backend_row.addWidget(QLabel("编码后端"))
-        self.backend_combo = QComboBox()
-        self.backend_combo.setMinimumHeight(self.backend_combo.fontMetrics().height() + 12)
-        for value, label in (
-            ("auto", "自动"), ("nvenc", "NVIDIA NVENC"), ("amf", "AMD AMF"),
-            ("qsv", "Intel Quick Sync"), ("cpu", "CPU"),
+        self.hardware_checks: dict[str, QCheckBox] = {}
+        for backend, label in (
+            ("nvenc", "NVIDIA NVENC 加速"), ("amf", "AMD AMF 加速"),
+            ("qsv", "Intel Quick Sync 加速"),
         ):
-            self.backend_combo.addItem(label, value)
-        self.backend_combo.setCurrentIndex(max(0, self.backend_combo.findData(host.encoding_backend)))
-        self.backend_combo.setToolTip("自动模式使用通过试编码的硬件，必要时回退到 CPU。")
-        backend_row.addWidget(self.backend_combo, 1)
+            check = QCheckBox(label)
+            check.setChecked(backend in host.enabled_hw_backends)
+            self.hardware_checks[backend] = check
+            backend_row.addWidget(check)
+        backend_row.addStretch(1)
         general_layout.addLayout(backend_row)
-        general_layout.addSpacing(8)
+        self.allow_cpu_check = QCheckBox("允许纯 CPU 编解码")
+        self.allow_cpu_check.setChecked(host.allow_cpu_encoding)
+        self.allow_cpu_check.setToolTip("没有可用硬件编码器时允许使用 CPU。关闭硬件编码并开启此项可只使用 CPU。")
+        general_layout.addWidget(self.allow_cpu_check)
         layout.addWidget(general_panel)
 
         encoder_panel = QFrame()
@@ -6174,7 +6198,9 @@ class SettingsDialog(QDialog):
 
     def _restore_defaults(self) -> None:
         self.non_strict_check.setChecked(bool(DEFAULT_PREFERENCES["non_strict_validation"]))
-        self.backend_combo.setCurrentIndex(self.backend_combo.findData("auto"))
+        for check in self.hardware_checks.values():
+            check.setChecked(True)
+        self.allow_cpu_check.setChecked(False)
         self.best_output_check.setChecked(bool(DEFAULT_PREFERENCES["prefer_smaller_output"]))
         self.debug_check.setChecked(bool(DEFAULT_PREFERENCES["debug_progress"]))
         self.update_check.setChecked(bool(DEFAULT_PREFERENCES["check_update_on_startup"]))
@@ -6584,6 +6610,9 @@ def load_app_preferences() -> dict[str, object]:
             for key in preferences:
                 if key in loaded:
                     preferences[key] = loaded[key]
+            previous_backend = loaded.get("encoding_backend")
+            if "enabled_hw_backends" not in loaded and previous_backend in BACKENDS:
+                preferences["enabled_hw_backends"] = (previous_backend,)
     except (OSError, json.JSONDecodeError, UnicodeError):
         pass
     if not valid_document:
@@ -6649,8 +6678,12 @@ class CodecFoundryWindow(QMainWindow):
         )
         self.prefer_smaller_output = bool(self.preferences["prefer_smaller_output"])
         self.non_strict_validation = bool(self.preferences["non_strict_validation"])
-        backend = self.preferences["encoding_backend"]
-        self.encoding_backend = backend if backend in ("auto", *BACKENDS, "cpu") else "auto"
+        enabled = self.preferences["enabled_hw_backends"]
+        self.enabled_hw_backends = (
+            tuple(backend for backend in BACKENDS if backend in enabled)
+            if isinstance(enabled, (list, tuple)) else BACKENDS
+        )
+        self.allow_cpu_encoding = self.preferences["allow_cpu_encoding"] is True
         self._validation_reviews: deque = deque()
         self._validation_review_active = False
         self.cq_values = {
@@ -6900,7 +6933,8 @@ class CodecFoundryWindow(QMainWindow):
             "encoder_hyperthread_extra": self.encoder_hyperthread_extra,
             "prefer_smaller_output": self.prefer_smaller_output,
             "non_strict_validation": self.non_strict_validation,
-            "encoding_backend": self.encoding_backend,
+            "enabled_hw_backends": self.enabled_hw_backends,
+            "allow_cpu_encoding": self.allow_cpu_encoding,
             "window_width": max(900, normal_size.width()),
             "window_height": max(680, normal_size.height()),
             "window_maximized": self.isMaximized(),
@@ -7553,7 +7587,10 @@ class CodecFoundryWindow(QMainWindow):
         self.encoder_hyperthread_extra = dialog.hyperthread_extra_spin.value()
         self.prefer_smaller_output = dialog.best_output_check.isChecked()
         self.non_strict_validation = dialog.non_strict_check.isChecked()
-        self.encoding_backend = dialog.backend_combo.currentData()
+        self.enabled_hw_backends = tuple(
+            backend for backend, check in dialog.hardware_checks.items() if check.isChecked()
+        )
+        self.allow_cpu_encoding = dialog.allow_cpu_check.isChecked()
         self.logging_enabled = dialog.logging_check.isChecked()
         self.log_max_entries = dialog.max_entries_spin.value()
         self.log_max_size_mb = dialog.max_size_spin.value()
@@ -7690,8 +7727,6 @@ class CodecFoundryWindow(QMainWindow):
             args.append("--no-cpu-affinity")
         if not self.prefer_smaller_output:
             args.append("--no-best-output")
-        if self.encoding_backend != "auto":
-            args.extend(["--backend", self.encoding_backend])
         if self.non_strict_validation:
             args.append("--non-strict-validation")
         if self.encoder_hyperthread_enabled:
@@ -7799,7 +7834,23 @@ class CodecFoundryWindow(QMainWindow):
         if self.intake_queue is None:
             self._log("后台调度器未就绪，任务请求被丢弃")
             return
-        self.intake_queue.put(SchedulerRequest(list(args), fresh=not restart))
+        self.intake_queue.put(SchedulerRequest(self._with_encoding_preferences(args), fresh=not restart))
+
+    def _with_encoding_preferences(self, args: Sequence[str]) -> list[str]:
+        """Use current settings for fresh, retried, and resumed GUI work."""
+        result = []
+        arguments = iter(args)
+        for arg in arguments:
+            if arg in ("--backend", "--disable-backend"):
+                next(arguments, None)
+            elif arg != "--allow-cpu" and not arg.startswith(("--backend=", "--disable-backend=")):
+                result.append(arg)
+        for backend in BACKENDS:
+            if backend not in self.enabled_hw_backends:
+                result.extend(["--disable-backend", backend])
+        if self.allow_cpu_encoding:
+            result.append("--allow-cpu")
+        return result
 
     def _build_restart_args(
         self, records: list[tuple[str, dict[str, object]]]
@@ -7950,7 +8001,9 @@ class CodecFoundryWindow(QMainWindow):
             kill_all_app_processes()
 
     def resume_paused_batch_if_available(self) -> bool:
-        if self.worker is not None and self.worker.is_alive():
+        if self.worker is not None and self.worker.is_alive() and (
+            self.scheduler is None or self.scheduler.shutdown or self._has_active_tasks()
+        ):
             return False
         state = load_paused_batch_state()
         if state is None:
@@ -8724,6 +8777,10 @@ class CodecFoundryWindow(QMainWindow):
             self.start_button.setEnabled(not self.closing)
             self._set_status(f"启动失败：{payload.get('text', '')}")
             return
+        if event_type == "no_hardware_encoder":
+            if not self.closing:
+                self._show_no_hardware_warning(str(payload.get("text") or ""))
+            return
         if event_type == "request_paused":
             self._set_status(str(payload.get("text") or "已暂停任务规划"))
             QTimer.singleShot(0, self.pause_all)
@@ -9019,6 +9076,19 @@ class CodecFoundryWindow(QMainWindow):
             self._update_slot_queue(slot_id)
             self._update_active_status()
             self._update_overall_progress()
+
+    def _show_no_hardware_warning(self, message: str) -> None:
+        box = QMessageBox(QMessageBox.Icon.Warning, "没有可用的硬件编码器", message, parent=self)
+        settings = box.addButton("打开设置", QMessageBox.ButtonRole.ActionRole)
+        dismiss = box.addButton("关闭", QMessageBox.ButtonRole.RejectRole)
+        for button, background in ((settings, COLOR_BLUE), (dismiss, COLOR_ENTRY)):
+            button.setStyleSheet(
+                f"QPushButton {{ color: white; background: {background}; padding: 5px 16px; }}"
+            )
+        box.setDefaultButton(dismiss)
+        box.exec()
+        if box.clickedButton() is settings:
+            self.show_settings()
 
     def _handle_validation_review(self, payload: dict[str, object]) -> None:
         """Serialize decisions from concurrent engines on the Qt thread."""
@@ -9602,11 +9672,7 @@ class CodecFoundryWindow(QMainWindow):
         if self.intake_queue is None:
             self._log("[单实例] 后台调度器未就绪，任务请求被丢弃")
             return
-        if self.encoding_backend != "auto" and not any(
-            arg == "--backend" or arg.startswith("--backend=") for arg in argv
-        ):
-            argv = [*argv, "--backend", self.encoding_backend]
-        self.intake_queue.put(SchedulerRequest(argv, fresh=False))
+        self.intake_queue.put(SchedulerRequest(self._with_encoding_preferences(argv), fresh=False))
         self._set_status("已接收外部任务，正在加入编码队列……")
 
     def _save_session_log(self) -> Path | None:

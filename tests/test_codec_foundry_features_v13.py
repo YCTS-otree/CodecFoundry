@@ -1460,6 +1460,39 @@ class NonStrictValidationTests(unittest.TestCase):
 
 
 class MultiBackendTests(unittest.TestCase):
+    def test_cpu_requires_opt_in_when_no_hardware_is_available(self):
+        parser = cf.build_parser()
+        self.assertFalse(parser.parse_args([]).allow_cpu)
+        self.assertTrue(parser.parse_args(["--allow-cpu"]).allow_cpu)
+        with mock.patch.object(cf, "available_ffmpeg_encoders", return_value={"libx265"}) as encoders:
+            with self.assertRaisesRegex(cf.NoHardwareEncoder, "允许纯 CPU 编解码"):
+                cf.prepare_encoding_devices("ffmpeg", [], "hevc", "auto", False, cf.ProcessController())
+            encoders.assert_not_called()
+            devices = cf.prepare_encoding_devices("ffmpeg", [], "hevc", "auto", True, cf.ProcessController())
+        self.assertEqual([device.backend for device in devices], ["cpu"])
+
+    def test_hardware_switches_and_cpu_warning_in_gui(self):
+        app = cf.QApplication.instance() or cf.QApplication([])
+        window = cf.CodecFoundryWindow()
+        dialog = cf.SettingsDialog(window)
+        try:
+            dialog._restore_defaults()
+            self.assertTrue(all(check.isChecked() for check in dialog.hardware_checks.values()))
+            self.assertFalse(dialog.allow_cpu_check.isChecked())
+            dialog.hardware_checks["amf"].setChecked(False)
+            dialog.allow_cpu_check.setChecked(True)
+            with mock.patch.object(window, "_save_preferences", return_value=True):
+                window.apply_settings_dialog(dialog)
+            args = window._with_encoding_preferences(["sample.mkv", "--backend", "nvenc"])
+            self.assertEqual(args, ["sample.mkv", "--disable-backend", "amf", "--allow-cpu"])
+            self.assertTrue(window._collect_preferences()["allow_cpu_encoding"])
+            with mock.patch.object(window, "_show_no_hardware_warning") as warning:
+                window._handle_backend_event("no_hardware_encoder", {"text": "请开启「允许纯 CPU 编解码」"})
+            warning.assert_called_once_with("请开启「允许纯 CPU 编解码」")
+        finally:
+            dialog.close()
+            _close_window(window)
+
     def test_probe_is_authoritative_and_no_nvidia_is_required(self):
         configured = cf.load_gpu_config(ROOT / "gpus.json")
         with mock.patch.object(cf, "detect_nvidia_gpus", side_effect=cf.TranscodeError("missing")), \

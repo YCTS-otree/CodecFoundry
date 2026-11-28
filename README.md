@@ -1,6 +1,6 @@
-# CodecFoundry v1.5.0 · HEVC / AV1 批量视频压制
+# CodecFoundry v1.5.1 · HEVC / AV1 批量视频压制
 
-当前源码入口为 `CodecFoundry.pyw`，应用内部版本为 1.5.0：PySide6 界面与 FFmpeg 编码调度均
+当前源码入口为 `CodecFoundry.pyw`，应用内部版本为 1.5.1：PySide6 界面与 FFmpeg 编码调度均
 内置在同一个源码文件中。程序读取 `gpus.json`，按每块卡的编码、解码能力和
 `encoder_engines` 数量调度多个视频。
 
@@ -62,10 +62,14 @@ PySide6 界面采用深灰背景、蓝色操作按钮、橙色进度条和紫色
 源码运行需要 Python 3.10+ 和 PySide6。硬件编码支持 NVIDIA NVENC、AMD AMF 和 Intel Quick Sync。
 在 Windows 上使用对应显卡驱动。CPU 编码可用 FFmpeg 的 libx265（HEVC）或 libsvtav1（AV1）。
 
-在设置中的「编码后端」选择自动、NVIDIA、AMD、Intel 或 CPU。命令行使用
-`--backend auto|nvenc|amf|qsv|cpu`。自动模式会让候选硬件实际编码三帧，再将任务分配给通过试编码的设备。
-单个任务失败时，先用相同编码器改为 CPU 解码，再尝试其他可用硬件编码器，最后尝试相同格式的 CPU 编码。
-选定某个硬件后端时，硬件尝试限定在该后端。使用 `--no-software-fallback` 可禁用自动切换到 CPU 编解码。
+在设置中可分别启用或关闭 NVIDIA NVENC、AMD AMF 和 Intel Quick Sync，三项默认开启。
+「允许纯 CPU 编解码」默认关闭。如果所选格式没有可用的硬件编码器，界面会提示开启此项。
+只使用 CPU 时，关闭三项硬件加速并开启此项。
+
+任务失败时，会用相同编码器尝试 CPU 解码，再尝试其他已启用的硬件编码器。开启「允许纯 CPU 编解码」后，
+还可回退到同一格式的 CPU 编码。命令行可以重复使用 `--disable-backend nvenc|amf|qsv`，
+使用 `--allow-cpu` 允许 CPU 回退，或使用 `--backend cpu` 明确指定纯 CPU 编解码。
+`--no-software-fallback` 可禁止自动 CPU 回退及硬件解码失败后的 CPU 解码重试。
 `--doctor` 显示实际试编码结果。AMD 和 Intel 当前各使用一个默认设备，NVIDIA 保留逐卡调度。
 
 `gpus.json` 中的型号用于估计解码能力和并行槽数。AMD 型号沿用 CPVC 能力表，Intel Arc 型号参考
