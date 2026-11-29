@@ -1,8 +1,12 @@
-# CodecFoundry v1.5.1 · HEVC / AV1 批量视频压制
+# CodecFoundry v1.6.0 · HEVC / AV1 批量视频压制
 
-当前源码入口为 `CodecFoundry.pyw`，应用内部版本为 1.5.1：PySide6 界面与 FFmpeg 编码调度均
+当前源码入口为 `CodecFoundry.pyw`，应用内部版本为 1.6.0：PySide6 界面与 FFmpeg 编码调度均
 内置在同一个源码文件中。程序读取 `gpus.json`，按每块卡的编码、解码能力和
 `encoder_engines` 数量调度多个视频。
+
+Windows 主窗口就绪或独立 CLI 完成实际转码任务规划后，程序在后台向 YCTS 提交一次启动统计。
+请求包含软件 ID、软件名称、与 CPVC 兼容的设备指纹和本次启动的随机事件 ID。
+同一启动的重试复用原事件，设备指纹不可用或网络持续失败时跳过。查询版本、诊断、试运行及转发到已有窗口均不计数。
 
 ## 图形界面
 

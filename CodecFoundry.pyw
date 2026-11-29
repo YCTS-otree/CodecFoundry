@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CodecFoundry v1.5.1: single-file PySide6 video transcoder.
+"""CodecFoundry v1.6.0: single-file PySide6 video transcoder.
 
 The backend and desktop UI intentionally live in this one source file.  The GPU
 capability database remains external data: driver/runtime discovery tells us which
@@ -40,6 +40,291 @@ from typing import Callable, Iterable, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZipFile
+
+import random
+import unicodedata
+import uuid
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
+
+
+# Device identity from the CPVC licensing Core (YCTS_MACHINE_V1).
+class MachineIdentityError(RuntimeError):
+    pass
+
+
+MACHINE_SCHEME = "YCTS_MACHINE_V1"
+_COMPONENT_ORDER = (
+    "SMBIOS_UUID",
+    "BASEBOARD_SERIAL",
+    "CPU_ID",
+    "MACHINE_GUID",
+)
+_PLACEHOLDERS = {
+    "NONE",
+    "NULL",
+    "UNKNOWN",
+    "DEFAULT STRING",
+    "TO BE FILLED BY O.E.M.",
+    "TO BE FILLED BY OEM",
+    "NOT SPECIFIED",
+    "SYSTEM SERIAL NUMBER",
+}
+_WHITE_SPACE = frozenset(
+    list(range(0x0009, 0x000E))
+    + [0x0020, 0x0085, 0x00A0, 0x1680]
+    + list(range(0x2000, 0x200B))
+    + [0x2028, 0x2029, 0x202F, 0x205F, 0x3000]
+)
+
+
+@dataclass(frozen=True)
+class MachineComponents:
+    smbios_uuid: tuple[str, ...] = ()
+    baseboard_serial: tuple[str, ...] = ()
+    cpu_id: tuple[str, ...] = ()
+    machine_guid: tuple[str, ...] = ()
+
+    def as_protocol_mapping(self) -> dict[str, tuple[str, ...]]:
+        return {
+            "SMBIOS_UUID": self.smbios_uuid,
+            "BASEBOARD_SERIAL": self.baseboard_serial,
+            "CPU_ID": self.cpu_id,
+            "MACHINE_GUID": self.machine_guid,
+        }
+
+
+def _collapse_unicode_whitespace(value: str) -> str:
+    output: list[str] = []
+    in_space = False
+    for character in value:
+        if ord(character) in _WHITE_SPACE:
+            if output and not in_space:
+                output.append(" ")
+            in_space = True
+        else:
+            output.append(character)
+            in_space = False
+    if output and output[-1] == " ":
+        output.pop()
+    return "".join(output)
+
+
+def normalize_component(value: object, *, is_uuid: bool = False) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    if is_uuid and len(text) >= 2 and text.startswith("{") and text.endswith("}"):
+        text = text[1:-1]
+    text = text.replace("\x00", "")
+    text = unicodedata.normalize("NFKC", text)
+    text = _collapse_unicode_whitespace(text).upper()
+    if not text or text in _PLACEHOLDERS:
+        return None
+    compact = text.replace("-", "").replace(" ", "")
+    if compact and (set(compact) == {"0"} or set(compact) == {"F"}):
+        return None
+    if is_uuid:
+        try:
+            text = str(uuid.UUID(text)).upper()
+        except ValueError:
+            pass
+    return text
+
+
+def _normalize_many(values: Iterable[object], *, is_uuid: bool = False) -> tuple[str, ...]:
+    normalized = {
+        item
+        for value in values
+        if (item := normalize_component(value, is_uuid=is_uuid)) is not None
+    }
+    return tuple(sorted(normalized, key=lambda item: item.encode("utf-8")))
+
+
+def normalize_components(
+    *,
+    smbios_uuid: Iterable[object] = (),
+    baseboard_serial: Iterable[object] = (),
+    cpu_id: Iterable[object] = (),
+    machine_guid: Iterable[object] = (),
+) -> MachineComponents:
+    return MachineComponents(
+        smbios_uuid=_normalize_many(smbios_uuid, is_uuid=True),
+        baseboard_serial=_normalize_many(baseboard_serial),
+        cpu_id=_normalize_many(cpu_id),
+        machine_guid=_normalize_many(machine_guid),
+    )
+
+
+def canonical_machine_material(components: MachineComponents) -> bytes:
+    mapping = components.as_protocol_mapping()
+    if not any(mapping.values()):
+        raise MachineIdentityError("no usable YCTS_MACHINE_V1 components are available")
+    lines = [MACHINE_SCHEME]
+    for key in _COMPONENT_ORDER:
+        escaped = (
+            value.replace("%", "%25").replace("|", "%7C")
+            for value in mapping[key]
+        )
+        lines.append(f"{key}={'|'.join(escaped)}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def machine_id_from_components(components: MachineComponents) -> str:
+    return hashlib.sha256(canonical_machine_material(components)).hexdigest()
+
+
+def _as_list(value: object) -> list[object]:
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _read_machine_guid() -> object | None:
+    try:
+        import winreg
+
+        access = winreg.KEY_READ
+        if hasattr(winreg, "KEY_WOW64_64KEY"):
+            access |= winreg.KEY_WOW64_64KEY
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Cryptography",
+            0,
+            access,
+        ) as key:
+            return winreg.QueryValueEx(key, "MachineGuid")[0]
+    except (ImportError, OSError):
+        return None
+
+
+def collect_windows_components() -> MachineComponents:
+    if os.name != "nt":
+        raise MachineIdentityError("YCTS_MACHINE_V1 collection is supported only on Windows")
+
+    script = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Console]::OutputEncoding
+$csp = Get-CimInstance Win32_ComputerSystemProduct | Select-Object -First 1
+$boards = @(Get-CimInstance Win32_BaseBoard | ForEach-Object { $_.SerialNumber })
+$cpus = @(Get-CimInstance Win32_Processor | ForEach-Object { $_.ProcessorId })
+[PSCustomObject]@{
+  smbios_uuid = $csp.UUID
+  baseboard_serial = $boards
+  cpu_id = $cpus
+} | ConvertTo-Json -Compress -Depth 3
+"""
+    try:
+        process = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MachineIdentityError(f"failed to query Windows CIM: {exc}") from exc
+
+    data: dict[str, object] = {}
+    if process.returncode == 0 and process.stdout.strip():
+        try:
+            parsed = json.loads(process.stdout)
+            if isinstance(parsed, dict):
+                data = parsed
+        except (json.JSONDecodeError, UnicodeError):
+            data = {}
+
+    components = normalize_components(
+        smbios_uuid=_as_list(data.get("smbios_uuid")),
+        baseboard_serial=_as_list(data.get("baseboard_serial")),
+        cpu_id=_as_list(data.get("cpu_id")),
+        machine_guid=_as_list(_read_machine_guid()),
+    )
+    if not any(components.as_protocol_mapping().values()):
+        detail = process.stderr.strip() or "CIM and registry returned no usable values"
+        raise MachineIdentityError(f"cannot build local machine identity: {detail}")
+    return components
+
+
+def get_machine_id() -> str:
+    """Collect this Windows machine and return its YCTS_MACHINE_V1 identifier."""
+
+    return machine_id_from_components(collect_windows_components())
+
+
+USAGE_ENDPOINT = "https://license.ycts.top/api/v1/usage"
+USAGE_RETRY_DELAYS = (5, 30, 120)
+
+
+def _retry_after(value):
+    if not value:
+        return None
+    try:
+        value = value.strip()
+        if value.isascii() and value.isdigit():
+            return float(value)
+        return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def _report_usage(deadline):
+    try:
+        machine_id = get_machine_id()
+        if not re.fullmatch("[0-9a-f]{64}", machine_id):
+            return
+        body = json.dumps({
+            "software_id": "codecfoundry",
+            "software_name": "CodecFoundry",
+            "machine_id": machine_id,
+            "event_id": str(uuid.uuid4()),
+        }).encode("utf-8")
+        request = Request(USAGE_ENDPOINT, data=body, method="POST",
+                          headers={"Content-Type": "application/json"})
+        for attempt in range(len(USAGE_RETRY_DELAYS) + 1):
+            if time.monotonic() >= deadline:
+                return
+            delay = None
+            try:
+                with urlopen(request, timeout=5):
+                    return
+            except HTTPError as exc:
+                with exc:
+                    if exc.code == 429:
+                        delay = _retry_after(exc.headers.get("Retry-After"))
+                    elif exc.code != 408 and not 500 <= exc.code < 600:
+                        return
+            except (OSError, HTTPException):
+                pass
+            if attempt == len(USAGE_RETRY_DELAYS):
+                return
+            if delay is None:
+                delay = USAGE_RETRY_DELAYS[attempt] * random.uniform(1, 1.2)
+            if time.monotonic() + delay >= deadline:
+                return
+            time.sleep(delay)
+    except Exception:
+        # Fingerprint and transport failures are private and never affect startup.
+        return
+
+
+def report_startup():
+    if os.name == "nt":
+        try:
+            threading.Thread(target=_report_usage, args=(time.monotonic() + 600,),
+                             name="CodecFoundry-Usage", daemon=True).start()
+        except RuntimeError:
+            pass
 
 
 def windows_creation_flags(*, new_process_group: bool = False) -> int:
@@ -121,7 +406,7 @@ VIDEO_EXTENSIONS = {
     ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4",
     ".mpeg", ".mpg", ".mts", ".ts", ".webm", ".wmv",
 }
-CODECFOUNDRY_VERSION = "1.5.1"
+CODECFOUNDRY_VERSION = "1.6.0"
 PREFERENCES_FORMAT_VERSION = "1.3.7"
 MIN_PREFERENCES_FORMAT_VERSION = (1, 3, 7, 0)
 HEVC_TO_AV1_CQ_RATIO = 1.235
@@ -3335,6 +3620,8 @@ def plan_cli_job(
 def main(
     argv: Sequence[str] | None = None,
     controller: ProcessController | None = None,
+    *,
+    standalone_launch: bool = False,
 ) -> int:
     parser = build_parser()
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
@@ -3398,6 +3685,8 @@ def main(
             args.hyperthread_extra,
         )
         active_slots = schedule_tasks(tasks, slots, settings)
+        if standalone_launch and not args.dry_run:
+            report_startup()
 
         ordered_tasks: list[dict[str, object]] = []
         max_queue = max((len(slot.tasks) for slot in active_slots), default=0)
@@ -9966,6 +10255,7 @@ def gui_main(argv: Sequence[str] | None = None) -> int:
     window = CodecFoundryWindow(ipc_server=ipc_server)
     window.startup_argv = list(gui_arguments)
     window.show()
+    QTimer.singleShot(0, report_startup)
     if ipc_server is None and use_ipc:
         # Lost the claim race: retry once the event loop is running.
         QTimer.singleShot(600, window.retry_ipc_claim)
@@ -9988,5 +10278,5 @@ if __name__ == "__main__":
             app = QApplication.instance() or QApplication(["CodecFoundry-forward"])
             if _forward_to_running_instance(cli_args):
                 raise SystemExit(0)
-        raise SystemExit(main(cli_args))
+        raise SystemExit(main(cli_args, standalone_launch=True))
     raise SystemExit(gui_main(sys.argv[1:]))

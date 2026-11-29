@@ -31,6 +31,96 @@ def make_task(output_name: str, codec: str = "hevc") -> cf.VideoTask:
     )
 
 
+class StartupUsageTests(unittest.TestCase):
+    def test_cpvc_fingerprint_vector(self):
+        components = cf.normalize_components(
+            smbios_uuid=["{00112233-4455-6677-8899-aabbccddeeff}"],
+            baseboard_serial=[" board\tserial ", "BOARD SERIAL", "To be filled by O.E.M."],
+            cpu_id=["ff-ff", " CPU|01% "],
+            machine_guid=["00000000-0000-0000-0000-000000000000", "guid-01"],
+        )
+        canonical = (b"YCTS_MACHINE_V1\nSMBIOS_UUID=00112233-4455-6677-8899-AABBCCDDEEFF\n"
+                     b"BASEBOARD_SERIAL=BOARD SERIAL\nCPU_ID=CPU%7C01%25\nMACHINE_GUID=GUID-01\n")
+        self.assertEqual(cf.machine_id_from_components(components), cf.hashlib.sha256(canonical).hexdigest())
+
+    def test_usage_over_http(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        received = []
+        statuses = iter([429, 503, 204, 204, 204, 422])
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append((self.path, self.headers["Content-Type"],
+                                 self.rfile.read(int(self.headers["Content-Length"]))))
+                status = next(statuses)
+                self.send_response(status)
+                if status == 429:
+                    self.send_header("Retry-After", "17")
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = cf.threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            endpoint = f"http://127.0.0.1:{server.server_port}/api/v1/usage"
+            try:
+                with (mock.patch.object(cf, "USAGE_ENDPOINT", endpoint),
+                      mock.patch.object(cf.time, "sleep") as sleep,
+                      mock.patch.object(cf, "get_machine_id",
+                                        side_effect=["a"*64, "a"*64, "b"*64, "b"*64, "invalid"])):
+                    for _ in range(5):
+                        cf._report_usage(cf.time.monotonic() + 600)
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(len(received), 6)
+        self.assertEqual(received[:3], [received[0]] * 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(sleep.call_args_list[0], mock.call(17))
+        events = []
+        for path, content_type, body in received:
+            self.assertEqual((path, content_type), ("/api/v1/usage", "application/json"))
+            self.assertLessEqual(len(body), 2048)
+            event = json.loads(body)
+            self.assertEqual(set(event), {"software_id", "software_name", "event_id", "machine_id"})
+            self.assertEqual((event["software_id"], event["software_name"]), ("codecfoundry", "CodecFoundry"))
+            self.assertEqual(cf.uuid.UUID(event["event_id"]).version, 4)
+            events.append(event)
+        self.assertEqual([e["machine_id"] for e in events], ["a"*64]*4 + ["b"*64]*2)
+        self.assertEqual(len({e["event_id"] for e in events}), 4)
+
+    def test_gui_reports_after_ready_only(self):
+        from contextlib import ExitStack
+
+        for forwarded, ready, expected in [(True, True, 0), (False, False, 0), (False, True, 1)]:
+            with self.subTest(forwarded=forwarded, ready=ready), ExitStack() as stack:
+                def replace(name, **kwargs):
+                    return stack.enter_context(mock.patch.object(cf, name, **kwargs))
+                for name in ("QApplication", "QPalette", "QColor", "detach_windows_console_for_gui",
+                             "load_application_icon", "CodecFoundryWindow"):
+                    replace(name)
+                replace("single_instance_preferred", return_value=True)
+                replace("acquire_single_instance", return_value=(mock.Mock(), forwarded))
+                replace("run_ffmpeg_startup_phase", return_value=ready)
+                report = replace("report_startup")
+                timer = replace("QTimer")
+                timer.singleShot.side_effect = lambda _, callback: callback()
+                cf.gui_main([])
+                self.assertEqual(report.call_count, expected)
+
+    def test_unreachable_service_stops_after_three_retries(self):
+        with (mock.patch.object(cf, "get_machine_id", return_value="a"*64),
+              mock.patch.object(cf, "urlopen", side_effect=TimeoutError) as send,
+              mock.patch.object(cf.time, "sleep") as sleep):
+            cf._report_usage(cf.time.monotonic() + 600)
+        self.assertEqual(send.call_count, 4)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertTrue(all(call.kwargs["timeout"] == 5 for call in send.call_args_list))
+
+
 def make_settings(codec: str = "hevc") -> cf.EncodeSettings:
     return cf.EncodeSettings(
         codec=codec,
