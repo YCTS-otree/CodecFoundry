@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CodecFoundry v1.6.0: single-file PySide6 video transcoder.
+"""CodecFoundry v1.6.1: single-file PySide6 video transcoder.
 
 The backend and desktop UI intentionally live in this one source file.  The GPU
 capability database remains external data: driver/runtime discovery tells us which
@@ -406,7 +406,7 @@ VIDEO_EXTENSIONS = {
     ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4",
     ".mpeg", ".mpg", ".mts", ".ts", ".webm", ".wmv",
 }
-CODECFOUNDRY_VERSION = "1.6.0"
+CODECFOUNDRY_VERSION = "1.6.1"
 PREFERENCES_FORMAT_VERSION = "1.3.7"
 MIN_PREFERENCES_FORMAT_VERSION = (1, 3, 7, 0)
 HEVC_TO_AV1_CQ_RATIO = 1.235
@@ -9751,9 +9751,9 @@ class CodecFoundryWindow(QMainWindow):
         changes_title.setObjectName("sectionTitle")
         changes = QLabel(
             f"v{APP_VERSION}（当前版本）\n"
-            "  1. HEVC / AV1 切换自动映射并分别保存 CQ\n"
-            "  2. 新增输出膨胀时换编码格式重试的择优机制\n"
-            "  3. 配置格式最低版本提升到 1.3.7\n\n"
+            "  新增非商业软件许可，分发时须免费提供对应源码\n\n"
+            "v1.4.1\n"
+            "  HEVC / AV1 独立 CQ、择优机制与配置版本检查\n\n"
             "v1.3.6\n"
             "  1. GPU 能力字典迁移到 APPDATA，并支持在线原子更新\n"
             "  2. 新增 GPU 型号近似匹配、未知型号试运行与 CPU 解码降级\n\n"
@@ -9794,13 +9794,13 @@ class CodecFoundryWindow(QMainWindow):
         layout.addWidget(github_button)
 
         footer = QHBoxLayout()
-        warning = QLabel("未经许可 严禁商用 禁止用于非法用途！")
-        warning.setObjectName("hint")
+        license_notice = QLabel("许可：非商业使用 · 免费分发")
+        license_notice.setObjectName("hint")
         close_button = QPushButton("返回")
         close_button.setObjectName("primaryButton")
         close_button.setMinimumWidth(170)
         close_button.clicked.connect(dialog.accept)
-        footer.addWidget(warning)
+        footer.addWidget(license_notice)
         footer.addStretch(1)
         footer.addWidget(close_button)
         layout.addLayout(footer)
