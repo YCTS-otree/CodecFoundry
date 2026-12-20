@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CodecFoundry v1.6.1: single-file PySide6 video transcoder.
+"""CodecFoundry v1.7.0: single-file PySide6 video transcoder.
 
 The backend and desktop UI intentionally live in this one source file.  The GPU
 capability database remains external data: driver/runtime discovery tells us which
@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -406,7 +407,7 @@ VIDEO_EXTENSIONS = {
     ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4",
     ".mpeg", ".mpg", ".mts", ".ts", ".webm", ".wmv",
 }
-CODECFOUNDRY_VERSION = "1.6.1"
+CODECFOUNDRY_VERSION = "1.7.0"
 PREFERENCES_FORMAT_VERSION = "1.3.7"
 MIN_PREFERENCES_FORMAT_VERSION = (1, 3, 7, 0)
 HEVC_TO_AV1_CQ_RATIO = 1.235
@@ -592,6 +593,7 @@ class EncodeSettings:
     copy_subtitles: bool
     prefer_smaller_output: bool = True
     non_strict_validation: bool = False
+    parallel_single_video: bool = True
 
 
 class ProcessController:
@@ -2036,6 +2038,11 @@ def schedule_tasks(
         chosen.tasks.append(task)
         loads[id(chosen)] += workload
     active = [slot for slot in slots if slot.tasks]
+    assign_slot_cores(active)
+    return active
+
+
+def assign_slot_cores(active: Sequence[EncoderSlot]) -> None:
     cpu_count = os.cpu_count() or 1
     # On Windows, SetProcessAffinityMask addresses one processor group (at most pointer width).
     addressable = min(cpu_count, ctypes.sizeof(ctypes.c_size_t) * 8) if os.name == "nt" else cpu_count
@@ -2043,7 +2050,6 @@ def schedule_tasks(
     for position, slot in enumerate(active):
         slot.slot_id = position
         slot.cpu_ids = tuple(cores[position::len(active)]) or (cores[position % len(cores)],)
-    return active
 
 
 def task_output_geometry(task: VideoTask, settings: EncodeSettings) -> tuple[int, int, float | None]:
@@ -2177,6 +2183,7 @@ def build_ffmpeg_command(
     ffmpeg: str,
     hardware_decode: bool,
     force_overwrite: bool = False,
+    video_only: bool = False,
 ) -> list[str]:
     command = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "warning"]
     command.append(
@@ -2190,10 +2197,14 @@ def build_ffmpeg_command(
     command += ["-i", str(task.source)]
     if task.clip_duration is not None:
         command += ["-t", f"{task.clip_duration:.6f}"]
-    command += ["-map", "0:v:0", "-map", "0:a?" ]
-    if settings.copy_subtitles:
-        command += ["-map", "0:s?"]
-    command += ["-map_metadata", "0", "-map_chapters", "0"]
+    command += ["-map", "0:v:0"]
+    if video_only:
+        command += ["-map_metadata", "-1", "-map_chapters", "-1"]
+    else:
+        command += ["-map", "0:a?"]
+        if settings.copy_subtitles:
+            command += ["-map", "0:s?"]
+        command += ["-map_metadata", "0", "-map_chapters", "0"]
 
     filters = []
     if settings.resolution:
@@ -2223,11 +2234,12 @@ def build_ffmpeg_command(
         command += ["-maxrate", format_bitrate(maxrate), "-bufsize", format_bitrate(bufsize)]
     if target_fps:
         command += ["-g", str(max(1, round(target_fps * 2)))]
-    command += ["-c:a", "copy"]
-    if settings.copy_subtitles:
-        command += ["-c:s", "mov_text" if task.output.suffix.lower() == ".mp4" else "copy"]
-    if task.output.suffix.lower() == ".mp4":
-        command += ["-movflags", "+faststart"]
+    if not video_only:
+        command += ["-c:a", "copy"]
+        if settings.copy_subtitles:
+            command += ["-c:s", "mov_text" if task.output.suffix.lower() == ".mp4" else "copy"]
+        if task.output.suffix.lower() == ".mp4":
+            command += ["-movflags", "+faststart"]
     command += [
         "-max_muxing_queue_size", "4096",
         "-stats_period", "0.5",
@@ -2291,6 +2303,8 @@ def run_ffmpeg(
     controller: ProcessController,
     progress_callback=None,
     task_key: str | None = None,
+    *,
+    group: ProcessController | None = None,
 ) -> tuple[int, str]:
     if controller.cancelled or (
         task_key is not None and controller.task_cancelled(task_key)
@@ -2325,6 +2339,8 @@ def run_ffmpeg(
                 controller.register(process)
             else:
                 controller.register(process, task_key)
+            if group is not None:
+                group.register(process)
             if affinity_enabled:
                 affinity_error = set_process_affinity(process, cpu_ids)
                 if affinity_error:
@@ -2356,8 +2372,11 @@ def run_ffmpeg(
                         "out_time": timestamp_to_seconds(values.get("out_time")),
                         "finished": value == "end",
                     }
-                    if progress_callback is not None:
-                        progress_callback(metrics)
+                    # A single-video job can switch to parallel encoding after
+                    # measuring its initial throughput. Reap this process first.
+                    if progress_callback is not None and progress_callback(metrics) is True:
+                        controller._request_stop(process)
+                        break
                     if value == "continue" and time.monotonic() - last_report >= 5:
                         say(
                             f"[进度] {label}  时间 {values.get('out_time', '?')}  "
@@ -2379,6 +2398,8 @@ def run_ffmpeg(
     finally:
         if process is not None:
             controller.unregister(process)
+            if group is not None:
+                group.unregister(process)
         if log_path is not None:
             try:
                 log_path.unlink(missing_ok=True)
@@ -2892,6 +2913,151 @@ def try_alternative_codec_for_larger_output(
     return settings, ""
 
 
+PARALLEL_THRESHOLD_SECONDS = 300.0
+
+
+def parallel_video_slots(
+    tasks: Sequence[VideoTask], slots: Sequence[EncoderSlot], settings: EncodeSettings,
+) -> tuple[EncoderSlot, ...]:
+    if not settings.parallel_single_video or len(tasks) != 1:
+        return ()
+    task = tasks[0]
+    if task.is_clip or not task.info.duration:
+        return ()
+    hardware = tuple(s for s in slots if s.gpu.backend != "cpu" and s.gpu.can_encode(settings.codec))
+    physical = {(s.gpu.backend, s.gpu.index, s.engine) for s in hardware}
+    if len(physical) < 2 or (task_total_frames(task, settings) or 0) < len(hardware):
+        return ()
+    return hardware
+
+
+def segment_boundaries(duration: float, frames: int, count: int) -> list[float]:
+    # Round cumulative positions, so fractional frame rates cannot accumulate
+    # a rounding error and adjacent intervals share the exact same boundary.
+    return [duration * round(frames * i / count) / frames for i in range(count + 1)]
+
+
+def align_segment_cuts(source: Path, cuts: list[float], ffprobe: str) -> list[float]:
+    """Seek to nearby source packets so concat does not lose fractional PTS offsets."""
+    intervals = ",".join(f"{cut:.6f}%{cut + 0.5:.6f}" for cut in cuts[1:-1])
+    result = run_captured_text([
+        ffprobe, "-v", "error", "-select_streams", "v:0", "-read_intervals", intervals,
+        "-show_entries", "packet=pts_time:format=start_time", "-of", "json", str(source),
+    ], timeout=30)
+    try:
+        data = json.loads(result.stdout)
+        origin = float(data.get("format", {}).get("start_time", 0))
+        times = [float(p["pts_time"]) - origin for p in data["packets"] if "pts_time" in p]
+    except (TypeError, KeyError, ValueError) as exc:
+        raise TranscodeError("无法读取分段边界的源视频时间戳") from exc
+    aligned = cuts.copy()
+    for i, cut in enumerate(cuts[1:-1], 1):
+        nearest = min(times, key=lambda pts: abs(pts - cut), default=cut)
+        if abs(nearest - cut) <= 0.5 and aligned[i-1] < nearest < cuts[i+1]:
+            aligned[i] = nearest
+    return aligned
+
+
+def segment_stream_info(path: Path, ffprobe: str) -> tuple[str, str, int]:
+    result = run_captured_text([
+        ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=time_base,extradata_hash,nb_frames", "-show_data_hash", "sha256",
+        "-of", "json", str(path),
+    ], timeout=30)
+    try:
+        stream = json.loads(result.stdout)["streams"][0]
+        return stream["time_base"], stream["extradata_hash"], int(stream["nb_frames"])
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise TranscodeError(f"无法核对分段视频流：{path.name}") from exc
+
+
+def encode_parallel_video(
+    task: VideoTask, settings: EncodeSettings, slots: Sequence[EncoderSlot],
+    ffmpeg: str, ffprobe: str, affinity_enabled: bool, controller: ProcessController,
+    progress_handler: Callable, label: str,
+) -> None:
+    """Encode video-only parts, then mux the original auxiliary streams once."""
+    task_key = str(task.output)
+    frames = task_total_frames(task, settings)
+    assert frames and task.info.duration
+    # With a requested frame rate, use exact output ticks for both seeking
+    # and concat timestamps. Independent -t rounding can add a frame per part.
+    timeline = frames / settings.fps_value if settings.fps_value else task.info.duration
+    cuts = segment_boundaries(timeline, frames, len(slots))
+    if not settings.fps_value:
+        cuts = align_segment_cuts(task.source, cuts, ffprobe)
+    temp_root = task.output.parent / "Temp"
+    temp_root.mkdir(exist_ok=True)
+    group = ProcessController()
+    with tempfile.TemporaryDirectory(prefix="cf-parts-", dir=temp_root) as folder:
+        root = Path(folder)
+        # Avoid re-importing unfinished parts when the user scans the folder recursively.
+        parts = [root / f"part{i}.cfpart" for i in range(len(slots))]
+
+        def encode_part(i: int) -> None:
+            slot = slots[i]
+            duration = cuts[i + 1] - cuts[i]
+            part = replace(task, output=parts[i], clip_start=cuts[i],
+                           clip_duration=duration if not settings.fps_value and i + 1 < len(slots) else None)
+            command = build_ffmpeg_command(
+                part, slot.gpu, settings, ffmpeg, slot.gpu.can_decode(task.info.codec),
+                video_only=True,
+            )
+            command[-1:-1] = ["-f", "mp4"]
+            part_frames = round(frames * (i + 1) / len(slots)) - round(frames * i / len(slots))
+            if settings.fps_value:
+                command[-1:-1] = ["-frames:v", str(part_frames)]
+            code, stderr = run_ffmpeg(
+                command, f"{label} · 分段 {i+1}/{len(slots)}", slot.cpu_ids,
+                affinity_enabled, controller,
+                lambda metrics: progress_handler(metrics, slot, part_frames),
+                task_key, group=group,
+            )
+            if code:
+                raise TranscodeError(f"第 {i+1} 段失败：{error_tail(stderr) or code}")
+
+        with ThreadPoolExecutor(max_workers=len(slots)) as pool:
+            futures = [pool.submit(encode_part, i) for i in range(len(slots))]
+            try:
+                for future in as_completed(futures):
+                    future.result()
+            except Exception:
+                # Stop only the sibling processes. The logical job can retry.
+                if not controller.cancelled and not controller.task_cancelled(task_key):
+                    group.cancel()
+                raise
+        streams = [segment_stream_info(path, ffprobe) for path in parts]
+        if len({stream[:2] for stream in streams}) != 1:
+            raise TranscodeError("各段的时间基或编码参数不一致")
+        encoded_frames = sum(stream[2] for stream in streams)
+        if encoded_frames != frames:
+            raise TranscodeError(f"分段总帧数 {encoded_frames} 与预计 {frames} 不一致")
+        manifest = root / "parts.ffconcat"
+        manifest.write_text("ffconcat version 1.0\n" + "".join(
+            f"file {path.name}\nduration {cuts[i+1] - cuts[i]:.9f}\n"
+            for i, path in enumerate(parts)
+        ), encoding="ascii")
+        emit_event("status", text=f"正在合并 {len(parts)} 个视频分段 · {task.label}")
+        command = [
+            ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "warning",
+            "-y" if settings.overwrite or task.overwrite_existing else "-n",
+            "-f", "concat", "-i", str(manifest), "-i", str(task.source),
+            "-map", "0:v:0", "-map", "1:a?", "-map_metadata", "1",
+            "-map_chapters", "1", "-c", "copy",
+        ]
+        mp4 = task.output.suffix.lower() == ".mp4"
+        if settings.copy_subtitles:
+            command += ["-map", "1:s?", "-c:s", "mov_text" if mp4 else "copy"]
+        if mp4:
+            command += ["-movflags", "+faststart"]
+            if settings.codec == "hevc":
+                command += ["-tag:v", "hvc1"]
+        command.append(str(task.output))
+        code, stderr = run_ffmpeg(command, f"{label} · 合并", (), False, controller, task_key=task_key)
+        if code:
+            raise TranscodeError(f"合并失败：{error_tail(stderr) or code}")
+
+
 @dataclass(frozen=True)
 class QueueView:
     """Snapshot of queue totals reported with a single task's lifecycle events."""
@@ -2900,6 +3066,8 @@ class QueueView:
     queue_total: int
     queue_equivalent_frames: float
     completed_equivalent_frames: float
+    segment_slots: tuple[EncoderSlot, ...] = ()
+    switch_segments: Callable[[bool], bool] | None = None
 
 
 def encode_task(
@@ -2988,7 +3156,10 @@ def encode_task(
         duration=task.info.duration,
     )
 
-    def progress_handler(metrics: dict[str, object]) -> None:
+    def progress_handler(
+        metrics: dict[str, object], current_slot: EncoderSlot = slot,
+        total_frames: int | None = total_frames,
+    ) -> None:
         frame = int(metrics.get("frame") or 0)
         out_time = metrics.get("out_time")
         processed_frames = frame
@@ -3005,7 +3176,7 @@ def encode_task(
         equivalent_fps = measured_fps * (width * height / REFERENCE_PIXELS)
         emit_event(
             "task_progress",
-            slot_id=slot.slot_id,
+            slot_id=current_slot.slot_id,
             task_index=task_index,
             progress=progress,
             frame=processed_frames,
@@ -3014,7 +3185,7 @@ def encode_task(
             speed=speed,
             eta_seconds=eta_seconds,
             equivalent_fps=equivalent_fps,
-            equivalent_frames=equivalent_frames,
+            equivalent_frames=(total_frames or 0) * width * height / REFERENCE_PIXELS,
             completed_equivalent_frames=completed_equivalent_frames,
             queue_equivalent_frames=queue_equivalent_frames,
             finished=bool(metrics.get("finished")),
@@ -3034,6 +3205,35 @@ def encode_task(
         for decode in ((True, False) if gpu.can_decode(task.info.codec) and software_fallback
                        else (gpu.can_decode(task.info.codec),))
     ]
+    # Sample the normal encode instead of delaying every short job with a
+    # benchmark. Exclude decoder/encoder startup from the measured rate.
+    first_sample: tuple[float, int] | None = None
+    decided = False
+    split = False
+
+    def initial_progress(metrics: dict[str, object]) -> bool:
+        nonlocal first_sample, decided, split
+        progress_handler(metrics)
+        frame = int(metrics.get("frame") or 0)
+        if decided or not frame or metrics.get("finished") or not total_frames:
+            return False
+        now = time.monotonic()
+        if first_sample is None:
+            first_sample = now, frame
+            return False
+        elapsed = now - first_sample[0]
+        delta = frame - first_sample[1]
+        if elapsed < 2 or delta <= 0:
+            return False
+        decided = True
+        estimate = total_frames * elapsed / delta
+        if estimate > PARALLEL_THRESHOLD_SECONDS and (
+            view.switch_segments is None or view.switch_segments(True)
+        ):
+            split = True
+            say(f"[分段] {label}：单路预计 {estimate:.1f} 秒，按 {len(view.segment_slots)} 个编码槽均分")
+        return split
+
     code, stderr_text = 130, ""
     for attempt, (gpu, decode) in enumerate(attempts):
         if controller.cancelled or controller.task_cancelled(task_key):
@@ -3045,9 +3245,36 @@ def encode_task(
             emit_event("task_retry", slot_id=slot.slot_id, filename=task.label,
                        backend=gpu.backend_name, device=gpu.name)
         command = build_ffmpeg_command(task, gpu, settings, ffmpeg, decode, force_overwrite=bool(attempt))
+        sample = not attempt and view.segment_slots and not protected_output
         code, stderr_text = run_ffmpeg(
-            command, label, slot.cpu_ids, affinity_enabled, controller, progress_handler, task_key,
+            command, label, slot.cpu_ids, affinity_enabled, controller,
+            initial_progress if sample else progress_handler, task_key,
         )
+        if split:
+            split = False
+            if controller.cancelled or controller.task_cancelled(task_key):
+                break
+            remove_partial_output(task)
+            for i, part_slot in enumerate(view.segment_slots):
+                emit_event("segment_start", slot_id=part_slot.slot_id, owner=slot.slot_id,
+                           filename=f"{task.label} · 分段 {i+1}/{len(view.segment_slots)}",
+                           equivalent_frames=equivalent_frames / len(view.segment_slots))
+            try:
+                encode_parallel_video(task, settings, view.segment_slots, ffmpeg, ffprobe,
+                                      affinity_enabled, controller, progress_handler, label)
+                code = 0
+            except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                if controller.cancelled or controller.task_cancelled(task_key):
+                    break
+                warn(f"{label}：{exc}，改为单路整片编码")
+                emit_event("segment_reset", slot_id=slot.slot_id, filename=task.label,
+                           equivalent_frames=equivalent_frames)
+                if view.switch_segments:
+                    view.switch_segments(False)
+                remove_partial_output(task)
+                code, stderr_text = run_ffmpeg(
+                    command, label, slot.cpu_ids, affinity_enabled, controller, progress_handler, task_key,
+                )
         if code == 0:
             slot = replace(slot, gpu=gpu)
             hardware_decode = decode
@@ -3238,6 +3465,7 @@ def run_slot(
     controller: ProcessController,
     ffprobe: str = "ffprobe",
     validation_gpus: Sequence[GpuCapability] = (),
+    segment_slots: tuple[EncoderSlot, ...] = (),
 ) -> list[tuple[VideoTask, bool, str]]:
     """Run one CLI encoder slot's static task list from first to last."""
     results: list[tuple[VideoTask, bool, str]] = []
@@ -3249,6 +3477,7 @@ def run_slot(
             queue_total=len(slot.tasks),
             queue_equivalent_frames=queue_equivalent_frames,
             completed_equivalent_frames=completed_equivalent_frames,
+            segment_slots=segment_slots,
         )
         result = encode_task(
             slot,
@@ -3416,6 +3645,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="最终校验失败时由 GUI 弹窗选择是否保留输出；无 GUI 时仍按严格模式处理",
     )
     parser.add_argument(
+        "--no-parallel-single-video", action="store_true",
+        help="关闭单视频预计编码超过 5 分钟时的多引擎分段并行",
+    )
+    parser.add_argument(
         "--encoder-hyperthread", action="store_true",
         help="编码核心超线程：为每个实际 NVENC 编码引擎安排多个并发任务",
     )
@@ -3558,6 +3791,7 @@ def plan_cli_job(
         copy_subtitles=not args.no_subtitles,
         prefer_smaller_output=not args.no_best_output,
         non_strict_validation=args.non_strict_validation,
+        parallel_single_video=not args.no_parallel_single_video,
     )
     if hlm_document is not None:
         all_tasks = make_hlm_tasks(
@@ -3685,6 +3919,12 @@ def main(
             args.hyperthread_extra,
         )
         active_slots = schedule_tasks(tasks, slots, settings)
+        segment_slots = parallel_video_slots(all_tasks, slots, settings)
+        if segment_slots and active_slots:
+            # Static scheduling normally numbers only the non-empty slots.
+            leader = active_slots[0]
+            segment_slots = (leader, *(s for s in segment_slots if s is not leader))
+            assign_slot_cores(segment_slots)
         if standalone_launch and not args.dry_run:
             report_startup()
 
@@ -3770,6 +4010,7 @@ def main(
                     controller,
                     args.ffprobe,
                     usable_gpus,
+                    segment_slots,
                 )
             )
 
@@ -5040,6 +5281,11 @@ class PendingTaskItem:
     affinity_enabled: bool
     software_fallback: bool
     validation_gpus: tuple[GpuCapability, ...]
+    segment_count: int = 1
+
+    @property
+    def slot_work(self) -> float:
+        return task_equivalent_frames(self.task, self.settings) / self.segment_count
 
 
 @dataclass
@@ -5226,9 +5472,9 @@ class LiveScheduler:
         for item in self.waiting:
             if item.settings.codec == plan.codec and item.preferred_slot in loads:
                 loads[item.preferred_slot] += task_equivalent_frames(item.task, item.settings)
-        for item in self.busy.values():
-            if item.settings.codec == plan.codec and item.preferred_slot in loads:
-                loads[item.preferred_slot] += task_equivalent_frames(item.task, item.settings)
+        for slot_id, item in self.busy.items():
+            if item.settings.codec == plan.codec and slot_id in loads:
+                loads[slot_id] += item.slot_work
         pairs = plan_task_assignment(plan.tasks, codec_slots, plan.settings, loads)
         busy_keys = {str(item.task.output) for item in self.busy.values()}
         new_items: list[PendingTaskItem] = []
@@ -5302,9 +5548,7 @@ class LiveScheduler:
                 "completed_count": count,
                 "completed_equivalent": work,
                 "queue_total": count + len(pending),
-                "queue_equivalent": work + sum(
-                    task_equivalent_frames(item.task, item.settings) for item in pending
-                ),
+                "queue_equivalent": work + sum(item.slot_work for item in pending),
             })
         emit_event("slot_queues", slots=summaries)
 
@@ -5384,12 +5628,35 @@ class LiveScheduler:
 
     def _worker_thread(self, slot: EncoderSlot, item: PendingTaskItem) -> None:
         slot_id = slot.slot_id
+
+        def switch_segments(enabled: bool) -> bool:
+            with self.lock:
+                # New submissions may have arrived during throughput sampling.
+                if enabled and (self.shutdown or self.waiting or len(self.busy) != 1
+                                or len(self.chunk_tasks) != 1):
+                    return False
+                item.segment_count = len(segments) if enabled else 1
+                for peer in segments[1:]:
+                    if enabled:
+                        self.busy[peer.slot_id] = item
+                    else:
+                        self.busy.pop(peer.slot_id, None)
+                self._emit_slot_queues_locked()
+                return True
+
         with self.lock:
+            peers = [
+                s for s in self.slots_by_codec.get(item.settings.codec, ())
+                if s is not slot and self._slot_matches_devices(s, item.validation_gpus, item.settings.codec)
+            ]
+            segments = parallel_video_slots(self.chunk_tasks, [slot, *peers], item.settings)
             view = QueueView(
                 task_index=self.completed_count,
                 queue_total=len(self.waiting) + len(self.busy),
                 queue_equivalent_frames=self.remaining_work,
                 completed_equivalent_frames=self.completed_work,
+                segment_slots=segments,
+                switch_segments=switch_segments,
             )
         try:
             result = encode_task(
@@ -5410,12 +5677,11 @@ class LiveScheduler:
             result = (item.task, False, f"调度异常：{type(exc).__name__}: {exc}")
             self._account_finished(item, "failed")
         with self.lock:
-            self.busy.pop(slot_id, None)
-            if result[1] or ("取消" not in result[2] and not result[2].startswith("跳过：")):
-                count, work = self.slot_completed.get(slot_id, (0, 0.0))
-                self.slot_completed[slot_id] = (
-                    count + 1, work + task_equivalent_frames(item.task, item.settings)
-                )
+            for occupied in segments if item.segment_count > 1 else (slot,):
+                self.busy.pop(occupied.slot_id, None)
+                if result[1] or ("取消" not in result[2] and not result[2].startswith("跳过：")):
+                    count, work = self.slot_completed.get(occupied.slot_id, (0, 0.0))
+                    self.slot_completed[occupied.slot_id] = (count + 1, work + item.slot_work)
             self.chunk_results.append(result)
             self.busy_threads.discard(threading.current_thread())
             self._emit_slot_queues_locked()
@@ -5623,6 +5889,7 @@ DEFAULT_PREFERENCES: dict[str, object] = {
     "single_instance": True,
     "drag_animation": True,
     "encoder_hyperthread": False,
+    "parallel_single_video": True,
     "encoder_hyperthread_mode": "multiplier",
     "encoder_hyperthread_extra": 1,
     "prefer_smaller_output": True,
@@ -5958,7 +6225,7 @@ def _cli_request_can_forward(argv: Sequence[str]) -> bool:
     """Only real job requests (HLM/video inputs) are forwarded to a GUI instance."""
     if any(flag in argv for flag in ("--version", "--help", "-h", "--doctor", "--dry-run")):
         return False
-    if any(arg.partition("=")[0] in ("--backend", "--disable-backend", "--allow-cpu") for arg in argv):
+    if any(arg.partition("=")[0] in ("--backend", "--disable-backend", "--allow-cpu", "--no-parallel-single-video") for arg in argv):
         return False
     return "--hlm" in argv or any(not str(item).startswith("-") for item in argv)
 
@@ -6395,6 +6662,12 @@ class SettingsDialog(QDialog):
             self._sync_hyperthread_controls
         )
         self._sync_hyperthread_controls()
+        self.parallel_single_check = QCheckBox("单视频分段并行（预计编码超过 5 分钟）")
+        self.parallel_single_check.setChecked(host.parallel_single_video)
+        self.parallel_single_check.setToolTip(
+            "至少需要两个物理编码引擎。按可用并发槽均分视频，例如两个引擎开启 ×2 后分为四段。"
+        )
+        encoder_layout.addWidget(self.parallel_single_check, 3, 0, 1, 4)
         layout.addWidget(encoder_panel)
 
         log_panel = QFrame()
@@ -6495,6 +6768,7 @@ class SettingsDialog(QDialog):
         self.update_check.setChecked(bool(DEFAULT_PREFERENCES["check_update_on_startup"]))
         self.single_instance_check.setChecked(bool(DEFAULT_PREFERENCES["single_instance"]))
         self.drag_animation_check.setChecked(bool(DEFAULT_PREFERENCES["drag_animation"]))
+        self.parallel_single_check.setChecked(bool(DEFAULT_PREFERENCES["parallel_single_video"]))
         self.hyperthread_check.setChecked(bool(DEFAULT_PREFERENCES["encoder_hyperthread"]))
         mode = str(DEFAULT_PREFERENCES["encoder_hyperthread_mode"])
         self.hyperthread_mode_combo.setCurrentIndex(
@@ -6956,6 +7230,7 @@ class CodecFoundryWindow(QMainWindow):
         self.check_update_on_startup = bool(self.preferences["check_update_on_startup"])
         self.single_instance_enabled = bool(self.preferences["single_instance"])
         self.drag_animation_enabled = bool(self.preferences["drag_animation"])
+        self.parallel_single_video = bool(self.preferences["parallel_single_video"])
         self.encoder_hyperthread_enabled = bool(
             self.preferences["encoder_hyperthread"]
         )
@@ -7217,6 +7492,7 @@ class CodecFoundryWindow(QMainWindow):
             "check_update_on_startup": self.check_update_on_startup,
             "single_instance": self.single_instance_enabled,
             "drag_animation": self.drag_animation_enabled,
+            "parallel_single_video": self.parallel_single_video,
             "encoder_hyperthread": self.encoder_hyperthread_enabled,
             "encoder_hyperthread_mode": self.encoder_hyperthread_mode,
             "encoder_hyperthread_extra": self.encoder_hyperthread_extra,
@@ -7869,6 +8145,7 @@ class CodecFoundryWindow(QMainWindow):
         self.check_update_on_startup = dialog.update_check.isChecked()
         self.single_instance_enabled = dialog.single_instance_check.isChecked()
         self.drag_animation_enabled = dialog.drag_animation_check.isChecked()
+        self.parallel_single_video = dialog.parallel_single_check.isChecked()
         self.encoder_hyperthread_enabled = dialog.hyperthread_check.isChecked()
         self.encoder_hyperthread_mode = str(
             dialog.hyperthread_mode_combo.currentData()
@@ -8132,11 +8409,13 @@ class CodecFoundryWindow(QMainWindow):
         for arg in arguments:
             if arg in ("--backend", "--disable-backend"):
                 next(arguments, None)
-            elif arg != "--allow-cpu" and not arg.startswith(("--backend=", "--disable-backend=")):
+            elif arg not in ("--allow-cpu", "--no-parallel-single-video") and not arg.startswith(("--backend=", "--disable-backend=")):
                 result.append(arg)
         for backend in BACKENDS:
             if backend not in self.enabled_hw_backends:
                 result.extend(["--disable-backend", backend])
+        if not self.parallel_single_video:
+            result.append("--no-parallel-single-video")
         if self.allow_cpu_encoding:
             result.append("--allow-cpu")
         return result
@@ -9272,7 +9551,29 @@ class CodecFoundryWindow(QMainWindow):
         state = self.slot_states.setdefault(slot_id, self._new_slot_state())
         widgets = self.slot_widgets[slot_id]
 
-        if event_type == "task_start":
+        if event_type == "segment_start":
+            state["segment_owner"] = int(payload["owner"])
+            state["rate_samples"] = deque()
+        if event_type in {"segment_reset", "task_done"}:
+            for peer_id, peer in self.slot_states.items():
+                if peer.get("segment_owner") != slot_id:
+                    continue
+                peer.pop("segment_owner")
+                if peer_id == slot_id:
+                    continue
+                self.active_slot_files.pop(peer_id, None)
+                peer["active"] = False
+                peer["current_equivalent"] = 0.0
+                peer_widgets = self.slot_widgets[peer_id]
+                completed = event_type == "task_done" and payload.get("status") == "success"
+                peer_widgets["current"].setValue(1000 if completed else 0)
+                peer_widgets["current_text"].setText("分段完成" if completed else "已停止分段")
+                if event_type == "segment_reset":
+                    peer_widgets["filename"].setText("等待任务")
+            if event_type == "segment_reset":
+                state["rate_samples"] = deque()
+
+        if event_type in {"task_start", "segment_start", "segment_reset"}:
             state.update(
                 {
                     "current_equivalent": float(payload.get("equivalent_frames") or 0),
@@ -9282,17 +9583,18 @@ class CodecFoundryWindow(QMainWindow):
                     "filename": str(payload.get("filename") or "未知文件"),
                 }
             )
-            self.session_completed_equivalent = float(
-                (
-                    float(payload.get("completed_equivalent_frames") or 0.0)
-                    + self.resume_completed_offset
+            if event_type == "task_start":
+                self.session_completed_equivalent = float(
+                    (
+                        float(payload.get("completed_equivalent_frames") or 0.0)
+                        + self.resume_completed_offset
+                    )
+                    or self.session_completed_equivalent
                 )
-                or self.session_completed_equivalent
-            )
+                task_key = str(payload.get("output") or payload.get("source") or "")
+                self._update_task_card(task_key, "running", slot_id, payload)
             self._record_queue_sample(state)
             self.active_slot_files[slot_id] = str(state["filename"])
-            task_key = str(payload.get("output") or payload.get("source") or "")
-            self._update_task_card(task_key, "running", slot_id, payload)
             widgets["filename"].setText(str(state["filename"]))
             widgets["current"].setValue(0)
             widgets["current_text"].setText("当前 0.0% · fps -- · ETA --")
@@ -9319,6 +9621,12 @@ class CodecFoundryWindow(QMainWindow):
             widgets["current_text"].setText(f"正在重试 · {device} / {backend}")
             return
         if event_type == "task_verification_start":
+            for peer_id, peer in self.slot_states.items():
+                if peer.get("segment_owner") == slot_id:
+                    peer["progress"] = 1.0
+                    self.slot_widgets[peer_id]["current_text"].setText("分段完成 · 等待整片校验")
+                    self.slot_widgets[peer_id]["current"].setValue(1000)
+                    self._update_slot_queue(peer_id)
             widgets["current"].setValue(1000)
             widgets["current_text"].setText("编码完成 · 全量解码校验中…")
             task_key = str(payload.get("output") or payload.get("source") or "")
@@ -9751,6 +10059,8 @@ class CodecFoundryWindow(QMainWindow):
         changes_title.setObjectName("sectionTitle")
         changes = QLabel(
             f"v{APP_VERSION}（当前版本）\n"
+            "  单视频预计编码超过 5 分钟时可自动分段并行，可在设置中关闭\n\n"
+            "v1.6.1\n"
             "  新增非商业软件许可，分发时须免费提供对应源码\n\n"
             "v1.4.1\n"
             "  HEVC / AV1 独立 CQ、择优机制与配置版本检查\n\n"

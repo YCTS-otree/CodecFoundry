@@ -1549,6 +1549,167 @@ class NonStrictValidationTests(unittest.TestCase):
             _close_window(window)
 
 
+class ParallelSingleVideoTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = cf.QApplication.instance() or cf.QApplication([])
+
+    def setUp(self):
+        self.gpu = cf.GpuCapability(0, "GPU", 2, frozenset({"hevc"}), frozenset({"h264"}))
+        self.settings = make_settings()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.task = cf.VideoTask(root / "source.mp4", root / "result.mp4",
+                                 cf.VideoInfo("h264", 1920, 1080, 30, duration=1000, frame_count=30000))
+        self.task.source.write_bytes(b"source")
+        self.slots = cf.create_slots([self.gpu], "hevc", True)
+        cf.assign_slot_cores(self.slots)
+
+    def test_physical_engines_gate_logical_slot_count(self):
+        def select(slots, tasks=None, **changes):
+            return cf.parallel_video_slots(tasks or [self.task], slots, cf.replace(self.settings, **changes))
+
+        self.assertEqual(len(select(self.slots)), 4)
+        self.assertEqual(len(select(cf.create_slots([self.gpu], "hevc", True, "input", 3))), 5)
+        one = cf.replace(self.gpu, encoder_engines=1)
+        self.assertFalse(select(cf.create_slots([one], "hevc", True)))
+        self.assertFalse(select(self.slots, [self.task, make_task("another.mp4")]))
+        self.assertFalse(select(self.slots, parallel_single_video=False))
+        self.assertFalse(select(self.slots, [cf.replace(self.task, clip_start=3)]))
+        self.assertEqual(cf.segment_boundaries(101, 101, 4), [0, 25, 50, 76, 101])
+
+    def test_variable_rate_cuts_use_real_presentation_timestamps(self):
+        packets = [{"pts_time": pts} for pts in (7.09, 6.98, 11.94, 12.01)]
+        probe = cf.subprocess.CompletedProcess([], 0, json.dumps({
+            "format": {"start_time": "2"}, "packets": packets,
+        }))
+        with mock.patch.object(cf, "run_captured_text", return_value=probe):
+            cuts = cf.align_segment_cuts(self.task.source, [0, 5, 10, 15], "ffprobe")
+        self.assertEqual([round(cut, 2) for cut in cuts], [0, 4.98, 10.01, 15])
+
+    def test_incompatible_parts_never_reach_muxer(self):
+        for last in [("1/30", "other", 7500), ("1/30", "same", 7499)]:
+            streams = [("1/30", "same", 7500)] * 3 + [last]
+            with (mock.patch.object(cf, "run_ffmpeg", return_value=(0, "")) as run,
+                  mock.patch.object(cf, "align_segment_cuts", side_effect=lambda _, cuts, __: cuts),
+                  mock.patch.object(cf, "segment_stream_info", side_effect=streams),
+                  self.assertRaises(cf.TranscodeError)):
+                cf.encode_parallel_video(self.task, self.settings, self.slots, "ffmpeg", "ffprobe",
+                                         False, cf.ProcessController(), mock.Mock(), "test")
+            self.assertEqual(run.call_count, 4)
+            self.assertFalse(self.task.output.exists())
+
+    def test_setting_saved_reset_and_used_for_retries(self):
+        window = cf.CodecFoundryWindow()
+        dialog = cf.SettingsDialog(window)
+        try:
+            dialog._restore_defaults()
+            self.assertTrue(dialog.parallel_single_check.isChecked())
+            dialog.parallel_single_check.setChecked(False)
+            with mock.patch.object(window, "_save_preferences", return_value=True):
+                window.apply_settings_dialog(dialog)
+            self.assertFalse(window._collect_preferences()["parallel_single_video"])
+            args = window._with_encoding_preferences(["video.mp4"])
+            self.assertTrue(cf.build_parser().parse_args(args).no_parallel_single_video)
+            self.assertFalse(cf._cli_request_can_forward(args))
+            window.parallel_single_video = True
+            self.assertNotIn("--no-parallel-single-video", window._with_encoding_preferences(args))
+        finally:
+            dialog.close()
+            _close_window(window)
+
+    def simulate(self, delta, failure=False, cancel=False, added=False):
+        scheduler = cf.LiveScheduler(cf.ProcessController())
+        tasks = [self.task]
+        plan = cf.JobPlan(tasks, [], tasks, self.settings, [self.gpu], None, "hevc", "mp4")
+        args = cf.build_parser().parse_args(["--encoder-hyperthread"])
+        events = []
+        cf.set_event_callback(lambda kind, payload: events.append((kind, payload)))
+        self.addCleanup(cf.set_event_callback, None)
+        scheduler._append_request_locked(plan, args, fresh=True)
+        with mock.patch.object(cf.threading.Thread, "start"):
+            scheduler.dispatch()
+        commands = []
+
+        def run(command, label, cores, affinity, controller, callback=None, task_key=None, **kwargs):
+            commands.append(command)
+            if len(commands) == 1:
+                callback({"frame": 10})
+                if added:
+                    scheduler.waiting.append(make_item("added.mp4"))
+                if callback({"frame": 10 + delta}):
+                    return 1, "stopped for parallel encoding"
+            if kwargs.get("group"):
+                if cancel:
+                    controller.cancel_task(task_key)
+                    return 130, "cancelled"
+                if failure:
+                    return 1, "segment failed"
+                callback({"frame": 7500, "finished": True})
+            Path(command[-1]).write_bytes(b"out")
+            return 0, ""
+
+        with (mock.patch.object(cf, "time") as clock,
+              mock.patch.object(cf, "run_ffmpeg", side_effect=run),
+              mock.patch.object(cf, "align_segment_cuts", side_effect=lambda _, cuts, __: cuts),
+              mock.patch.object(cf, "segment_stream_info", return_value=("1/30", "same", 7500)),
+              mock.patch.object(cf, "validate_existing_output", return_value=(True, "ok")) as validate):
+            clock.monotonic.side_effect = lambda: 10 if clock.monotonic.call_count == 1 else 12
+            scheduler._worker_thread(scheduler.slots[0], scheduler.busy[0])
+        self.assertFalse(scheduler.busy)
+        self.assertEqual(len(scheduler.chunk_results), 1)
+        self.assertEqual(scheduler.chunk_results[0][1], not cancel)
+        self.assertEqual(validate.call_count, 0 if cancel else 1)
+        self.assertEqual(sum(k == "task_done" for k, _ in events), 1)
+        self.assertFalse(list(self.task.output.parent.glob("Temp/cf-parts-*")))
+        return scheduler, commands, events
+
+    def test_exact_five_minutes_or_faster_and_new_submissions_stay_single(self):
+        for delta, added in ((200, False), (210, False), (190, True)):
+            with self.subTest(delta=delta, added=added):
+                self.task.output.unlink(missing_ok=True)
+                scheduler, commands, _ = self.simulate(delta, added=added)
+                self.assertEqual(len(commands), 1)
+                self.assertEqual(scheduler.slot_completed, {0: (1, 30000)})
+
+    def test_parallel_lifecycle_and_one_report_entry(self):
+        scheduler, commands, events = self.simulate(199)
+        self.assertEqual(len(commands), 6)
+        self.assertEqual(scheduler.completed_count, 1)
+        self.assertEqual(scheduler.slot_completed, {i: (1, 7500) for i in range(4)})
+        self.assertEqual(sorted(float(cmd[cmd.index("-ss")+1]) for cmd in commands[1:-1]),
+                         [0, 250, 500, 750])
+        for cmd in commands[1:-1]:
+            self.assertNotIn("0:a?", cmd)
+            self.assertNotIn("0:s?", cmd)
+        self.assertIn("1:a?", commands[-1])
+        self.assertIn("1:s?", commands[-1])
+        window = cf.CodecFoundryWindow()
+        try:
+            for kind, payload in events:
+                window._handle_backend_event(kind, payload)
+            self.assertEqual(len(window.task_records), 1)
+            self.assertEqual(window.session_completed_count, 1)
+            self.assertFalse(window.active_slot_files)
+            for i in range(4):
+                self.assertEqual(window.slot_widgets[i]["queue"].value(), 1000)
+                self.assertFalse(window.slot_states[i]["active"])
+        finally:
+            _close_window(window)
+
+    def test_failure_retries_single_and_cancellation_never_retries(self):
+        scheduler, commands, events = self.simulate(190, failure=True)
+        self.assertIn("segment_reset", [kind for kind, _ in events])
+        self.assertEqual(commands[-1], commands[0])
+        self.assertEqual(scheduler.slot_completed, {0: (1, 30000)})
+        self.task.output.unlink()
+        scheduler, commands, _ = self.simulate(190, cancel=True)
+        self.assertEqual(commands.count(commands[0]), 1)
+        self.assertFalse(scheduler.slot_completed)
+        self.assertFalse(self.task.output.exists())
+
+
 class MultiBackendTests(unittest.TestCase):
     def test_cpu_requires_opt_in_when_no_hardware_is_available(self):
         parser = cf.build_parser()
