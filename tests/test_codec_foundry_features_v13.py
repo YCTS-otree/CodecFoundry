@@ -1606,7 +1606,10 @@ class ParallelSingleVideoTests(unittest.TestCase):
         try:
             dialog._restore_defaults()
             self.assertTrue(dialog.parallel_single_check.isChecked())
+            self.assertEqual(dialog.parallel_minutes_spin.value(), 3)
+            dialog.parallel_minutes_spin.setValue(7)
             dialog.parallel_single_check.setChecked(False)
+            self.assertFalse(dialog.parallel_minutes_spin.isEnabled())
             with mock.patch.object(window, "_save_preferences", return_value=True):
                 window.apply_settings_dialog(dialog)
             self.assertFalse(window._collect_preferences()["parallel_single_video"])
@@ -1614,12 +1617,15 @@ class ParallelSingleVideoTests(unittest.TestCase):
             self.assertTrue(cf.build_parser().parse_args(args).no_parallel_single_video)
             self.assertFalse(cf._cli_request_can_forward(args))
             window.parallel_single_video = True
-            self.assertNotIn("--no-parallel-single-video", window._with_encoding_preferences(args))
+            args = window._with_encoding_preferences(args + ["--parallel-threshold-minutes=1"])
+            self.assertNotIn("--no-parallel-single-video", args)
+            self.assertEqual(cf.build_parser().parse_args(args).parallel_threshold_minutes, 7)
+            self.assertEqual(window._collect_preferences()["parallel_threshold_minutes"], 7)
         finally:
             dialog.close()
             _close_window(window)
 
-    def simulate(self, delta, failure=False, cancel=False, added=False):
+    def simulate(self, delta, failure=False, cancel=False, added=False, seconds=5):
         scheduler = cf.LiveScheduler(cf.ProcessController())
         tasks = [self.task]
         plan = cf.JobPlan(tasks, [], tasks, self.settings, [self.gpu], None, "hevc", "mp4")
@@ -1636,6 +1642,7 @@ class ParallelSingleVideoTests(unittest.TestCase):
             commands.append(command)
             if len(commands) == 1:
                 callback({"frame": 10})
+                self.assertFalse(callback({"frame": 15}))  # 4.99 s, even a slow sample must wait
                 if added:
                     scheduler.waiting.append(make_item("added.mp4"))
                 if callback({"frame": 10 + delta}):
@@ -1655,7 +1662,9 @@ class ParallelSingleVideoTests(unittest.TestCase):
               mock.patch.object(cf, "align_segment_cuts", side_effect=lambda _, cuts, __: cuts),
               mock.patch.object(cf, "segment_stream_info", return_value=("1/30", "same", 7500)),
               mock.patch.object(cf, "validate_existing_output", return_value=(True, "ok")) as validate):
-            clock.monotonic.side_effect = lambda: 10 if clock.monotonic.call_count == 1 else 12
+            samples = iter((10, 14.99, 10 + seconds))
+            clock.monotonic.side_effect = lambda: next(samples, 30)
+            clock.perf_counter.side_effect = [100.0, 168.24, 3600.0]
             scheduler._worker_thread(scheduler.slots[0], scheduler.busy[0])
         self.assertFalse(scheduler.busy)
         self.assertEqual(len(scheduler.chunk_results), 1)
@@ -1665,16 +1674,24 @@ class ParallelSingleVideoTests(unittest.TestCase):
         self.assertFalse(list(self.task.output.parent.glob("Temp/cf-parts-*")))
         return scheduler, commands, events
 
-    def test_exact_five_minutes_or_faster_and_new_submissions_stay_single(self):
-        for delta, added in ((200, False), (210, False), (190, True)):
+    def test_custom_threshold_suppresses_split(self):
+        self.settings = cf.replace(self.settings, parallel_threshold_minutes=6)
+        _, commands, _ = self.simulate(500)  # 300 seconds
+        self.assertEqual(len(commands), 1)
+
+    def test_exact_three_minutes_or_faster_and_new_submissions_stay_single(self):
+        for delta, added in ((1000, False), (1100, False), (900, True)):
             with self.subTest(delta=delta, added=added):
                 self.task.output.unlink(missing_ok=True)
-                scheduler, commands, _ = self.simulate(delta, added=added)
+                scheduler, commands, _ = self.simulate(delta, added=added, seconds=6)
                 self.assertEqual(len(commands), 1)
                 self.assertEqual(scheduler.slot_completed, {0: (1, 30000)})
 
     def test_parallel_lifecycle_and_one_report_entry(self):
-        scheduler, commands, events = self.simulate(199)
+        scheduler, commands, events = self.simulate(833)
+        elapsed = [p["elapsed_seconds"] for k, p in events if k in ("task_verification_start", "task_done")]
+        self.assertEqual([round(t, 2) for t in elapsed], [68.24, 68.24])
+        self.assertIn("耗时 00:01:08.2", scheduler.chunk_results[0][2])
         self.assertEqual(len(commands), 6)
         self.assertEqual(scheduler.completed_count, 1)
         self.assertEqual(scheduler.slot_completed, {i: (1, 7500) for i in range(4)})
@@ -1691,6 +1708,10 @@ class ParallelSingleVideoTests(unittest.TestCase):
                 window._handle_backend_event(kind, payload)
             self.assertEqual(len(window.task_records), 1)
             self.assertEqual(window.session_completed_count, 1)
+            key = str(self.task.output)
+            self.assertEqual(window.task_widgets[key]["elapsed"].text(), "耗时 00:01:08.2")
+            window._update_task_card(key, "waiting", 0)
+            self.assertEqual(window.task_widgets[key]["elapsed"].text(), "")
             self.assertFalse(window.active_slot_files)
             for i in range(4):
                 self.assertEqual(window.slot_widgets[i]["queue"].value(), 1000)

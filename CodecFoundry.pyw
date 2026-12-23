@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CodecFoundry v1.7.0: single-file PySide6 video transcoder.
+"""CodecFoundry v1.8.0: single-file PySide6 video transcoder.
 
 The backend and desktop UI intentionally live in this one source file.  The GPU
 capability database remains external data: driver/runtime discovery tells us which
@@ -407,7 +407,9 @@ VIDEO_EXTENSIONS = {
     ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4",
     ".mpeg", ".mpg", ".mts", ".ts", ".webm", ".wmv",
 }
-CODECFOUNDRY_VERSION = "1.7.0"
+CODECFOUNDRY_VERSION = "1.8.0"
+DEFAULT_PARALLEL_MINUTES = 3
+PARALLEL_SAMPLE_SECONDS = 5.0
 PREFERENCES_FORMAT_VERSION = "1.3.7"
 MIN_PREFERENCES_FORMAT_VERSION = (1, 3, 7, 0)
 HEVC_TO_AV1_CQ_RATIO = 1.235
@@ -594,6 +596,7 @@ class EncodeSettings:
     prefer_smaller_output: bool = True
     non_strict_validation: bool = False
     parallel_single_video: bool = True
+    parallel_threshold_minutes: int = DEFAULT_PARALLEL_MINUTES
 
 
 class ProcessController:
@@ -2913,7 +2916,10 @@ def try_alternative_codec_for_larger_output(
     return settings, ""
 
 
-PARALLEL_THRESHOLD_SECONDS = 300.0
+def format_processing_time(seconds: float) -> str:
+    hours, remainder = divmod(round(seconds * 10), 36000)
+    minutes, tenths = divmod(remainder, 600)
+    return f"耗时 {hours:02d}:{minutes:02d}:{tenths / 10:04.1f}"
 
 
 def parallel_video_slots(
@@ -3117,6 +3123,7 @@ def encode_task(
             output=str(task.output),
         )
         return task, False, detail
+    processing_started = time.perf_counter()
     hardware_decode = slot.gpu.can_decode(task.info.codec)
     device_label = "CPU" if slot.gpu.backend == "cpu" else f"GPU{slot.gpu.index}"
     label = f"{device_label}/E{slot.slot_id} {task.label}"
@@ -3223,11 +3230,11 @@ def encode_task(
             return False
         elapsed = now - first_sample[0]
         delta = frame - first_sample[1]
-        if elapsed < 2 or delta <= 0:
+        if elapsed < PARALLEL_SAMPLE_SECONDS or delta <= 0:
             return False
         decided = True
         estimate = total_frames * elapsed / delta
-        if estimate > PARALLEL_THRESHOLD_SECONDS and (
+        if estimate > settings.parallel_threshold_minutes * 60 and (
             view.switch_segments is None or view.switch_segments(True)
         ):
             split = True
@@ -3332,9 +3339,14 @@ def encode_task(
                 queue_equivalent_frames=queue_now,
             )
             return task, False, result_detail
+        # Include retries, merging and any source-copy fallback, but not verification.
+        elapsed_seconds = time.perf_counter() - processing_started
+        elapsed_text = format_processing_time(elapsed_seconds)
+        say(f"[落盘] {label} · {elapsed_text} -> {task.output}")
         kept_source = preservation_status == "kept"
         emit_event(
             "task_verification_start",
+            elapsed_seconds=elapsed_seconds,
             slot_id=slot.slot_id,
             task_index=task_index,
             source=str(task.source),
@@ -3388,6 +3400,7 @@ def encode_task(
                 remove_partial_output(task)
             method = "CPU" if slot.gpu.backend == "cpu" else "GPU"
             detail = f"编码完成，但最终输出未通过 {method} 校验：{validation_detail}"
+            detail += f"；{elapsed_text}"
             detail += "；用户选择保留输出（校验未通过）" if retained_output else "；已删除未通过校验的输出"
             say(f"[失败] {label}\n{detail}")
             completed_now, queue_now = updated_totals("failed")
@@ -3400,6 +3413,7 @@ def encode_task(
                 output=str(task.output),
                 error=detail,
                 retained_output=retained_output,
+                elapsed_seconds=elapsed_seconds,
                 completed_equivalent_frames=completed_now,
                 queue_equivalent_frames=queue_now,
             )
@@ -3409,6 +3423,7 @@ def encode_task(
             if result_detail
             else validation_detail
         )
+        result_detail += f"；{elapsed_text}"
         if source_timestamps is not None:
             try:
                 apply_file_timestamps(task.output, source_timestamps)
@@ -3434,6 +3449,7 @@ def encode_task(
             input_size=task.source.stat().st_size if task.source.exists() else None,
             output_size=task.output.stat().st_size if task.output.exists() else None,
             kept_source=kept_source,
+            elapsed_seconds=elapsed_seconds,
             detail=result_detail,
             completed_equivalent_frames=completed_now,
             queue_equivalent_frames=queue_now,
@@ -3646,7 +3662,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-parallel-single-video", action="store_true",
-        help="关闭单视频预计编码超过 5 分钟时的多引擎分段并行",
+        help="关闭单视频多引擎分段并行",
+    )
+    parser.add_argument(
+        "--parallel-threshold-minutes", type=int, default=DEFAULT_PARALLEL_MINUTES,
+        help="单路测速 5 秒后，预计整片编码超过此分钟数时分段（默认 3）",
     )
     parser.add_argument(
         "--encoder-hyperthread", action="store_true",
@@ -3745,6 +3765,8 @@ def plan_cli_job(
             args.no_subtitles = not defaults["copy_subtitles"]
     elif not args.inputs:
         parser.error("至少需要一个输入文件/目录或 --hlm（也可使用 --doctor）")
+    if args.parallel_threshold_minutes < 1:
+        parser.error("--parallel-threshold-minutes 必须为正整数")
     if not 0 <= args.cq <= 51:
         parser.error("--cq 必须在 0 到 51 之间")
     if not 0 <= args.lookahead <= 32:
@@ -3792,6 +3814,7 @@ def plan_cli_job(
         prefer_smaller_output=not args.no_best_output,
         non_strict_validation=args.non_strict_validation,
         parallel_single_video=not args.no_parallel_single_video,
+        parallel_threshold_minutes=args.parallel_threshold_minutes,
     )
     if hlm_document is not None:
         all_tasks = make_hlm_tasks(
@@ -5890,6 +5913,7 @@ DEFAULT_PREFERENCES: dict[str, object] = {
     "drag_animation": True,
     "encoder_hyperthread": False,
     "parallel_single_video": True,
+    "parallel_threshold_minutes": DEFAULT_PARALLEL_MINUTES,
     "encoder_hyperthread_mode": "multiplier",
     "encoder_hyperthread_extra": 1,
     "prefer_smaller_output": True,
@@ -6225,7 +6249,9 @@ def _cli_request_can_forward(argv: Sequence[str]) -> bool:
     """Only real job requests (HLM/video inputs) are forwarded to a GUI instance."""
     if any(flag in argv for flag in ("--version", "--help", "-h", "--doctor", "--dry-run")):
         return False
-    if any(arg.partition("=")[0] in ("--backend", "--disable-backend", "--allow-cpu", "--no-parallel-single-video") for arg in argv):
+    local_options = {"--backend", "--disable-backend", "--allow-cpu",
+                     "--no-parallel-single-video", "--parallel-threshold-minutes"}
+    if any(arg.partition("=")[0] in local_options for arg in argv):
         return False
     return "--hlm" in argv or any(not str(item).startswith("-") for item in argv)
 
@@ -6662,12 +6688,23 @@ class SettingsDialog(QDialog):
             self._sync_hyperthread_controls
         )
         self._sync_hyperthread_controls()
-        self.parallel_single_check = QCheckBox("单视频分段并行（预计编码超过 5 分钟）")
+        self.parallel_single_check = QCheckBox("单视频分段并行")
         self.parallel_single_check.setChecked(host.parallel_single_video)
         self.parallel_single_check.setToolTip(
             "至少需要两个物理编码引擎。按可用并发槽均分视频，例如两个引擎开启 ×2 后分为四段。"
         )
-        encoder_layout.addWidget(self.parallel_single_check, 3, 0, 1, 4)
+        self.parallel_minutes_spin = QSpinBox()
+        self.parallel_minutes_spin.setRange(1, 9999)
+        self.parallel_minutes_spin.setSuffix(" 分钟")
+        self.parallel_minutes_spin.setValue(host.parallel_threshold_minutes)
+        self.parallel_minutes_spin.setEnabled(self.parallel_single_check.isChecked())
+        self.parallel_single_check.toggled.connect(self.parallel_minutes_spin.setEnabled)
+        parallel_row = QHBoxLayout()
+        parallel_row.addWidget(self.parallel_single_check)
+        parallel_row.addStretch(1)
+        parallel_row.addWidget(QLabel("测速 5 秒，预计耗时超过"))
+        parallel_row.addWidget(self.parallel_minutes_spin)
+        encoder_layout.addLayout(parallel_row, 3, 0, 1, 4)
         layout.addWidget(encoder_panel)
 
         log_panel = QFrame()
@@ -6769,6 +6806,7 @@ class SettingsDialog(QDialog):
         self.single_instance_check.setChecked(bool(DEFAULT_PREFERENCES["single_instance"]))
         self.drag_animation_check.setChecked(bool(DEFAULT_PREFERENCES["drag_animation"]))
         self.parallel_single_check.setChecked(bool(DEFAULT_PREFERENCES["parallel_single_video"]))
+        self.parallel_minutes_spin.setValue(DEFAULT_PARALLEL_MINUTES)
         self.hyperthread_check.setChecked(bool(DEFAULT_PREFERENCES["encoder_hyperthread"]))
         mode = str(DEFAULT_PREFERENCES["encoder_hyperthread_mode"])
         self.hyperthread_mode_combo.setCurrentIndex(
@@ -7197,6 +7235,9 @@ def load_app_preferences() -> dict[str, object]:
     preferences["log_max_size_mb"] = limited_int(
         "log_max_size_mb", 8, 1, 1024
     )
+    preferences["parallel_threshold_minutes"] = limited_int(
+        "parallel_threshold_minutes", DEFAULT_PARALLEL_MINUTES, 1, 9999
+    )
     preferences["encoder_hyperthread_extra"] = limited_int(
         "encoder_hyperthread_extra", 1, 1, 4
     )
@@ -7231,6 +7272,7 @@ class CodecFoundryWindow(QMainWindow):
         self.single_instance_enabled = bool(self.preferences["single_instance"])
         self.drag_animation_enabled = bool(self.preferences["drag_animation"])
         self.parallel_single_video = bool(self.preferences["parallel_single_video"])
+        self.parallel_threshold_minutes = int(self.preferences["parallel_threshold_minutes"])
         self.encoder_hyperthread_enabled = bool(
             self.preferences["encoder_hyperthread"]
         )
@@ -7493,6 +7535,7 @@ class CodecFoundryWindow(QMainWindow):
             "single_instance": self.single_instance_enabled,
             "drag_animation": self.drag_animation_enabled,
             "parallel_single_video": self.parallel_single_video,
+            "parallel_threshold_minutes": self.parallel_threshold_minutes,
             "encoder_hyperthread": self.encoder_hyperthread_enabled,
             "encoder_hyperthread_mode": self.encoder_hyperthread_mode,
             "encoder_hyperthread_extra": self.encoder_hyperthread_extra,
@@ -8146,6 +8189,7 @@ class CodecFoundryWindow(QMainWindow):
         self.single_instance_enabled = dialog.single_instance_check.isChecked()
         self.drag_animation_enabled = dialog.drag_animation_check.isChecked()
         self.parallel_single_video = dialog.parallel_single_check.isChecked()
+        self.parallel_threshold_minutes = dialog.parallel_minutes_spin.value()
         self.encoder_hyperthread_enabled = dialog.hyperthread_check.isChecked()
         self.encoder_hyperthread_mode = str(
             dialog.hyperthread_mode_combo.currentData()
@@ -8407,15 +8451,19 @@ class CodecFoundryWindow(QMainWindow):
         result = []
         arguments = iter(args)
         for arg in arguments:
-            if arg in ("--backend", "--disable-backend"):
-                next(arguments, None)
-            elif arg not in ("--allow-cpu", "--no-parallel-single-video") and not arg.startswith(("--backend=", "--disable-backend=")):
+            option = arg.partition("=")[0]
+            if option in ("--backend", "--disable-backend", "--parallel-threshold-minutes"):
+                if arg == option:
+                    next(arguments, None)
+            elif arg not in ("--allow-cpu", "--no-parallel-single-video"):
                 result.append(arg)
         for backend in BACKENDS:
             if backend not in self.enabled_hw_backends:
                 result.extend(["--disable-backend", backend])
         if not self.parallel_single_video:
             result.append("--no-parallel-single-video")
+        elif self.parallel_threshold_minutes != DEFAULT_PARALLEL_MINUTES:
+            result.extend(["--parallel-threshold-minutes", str(self.parallel_threshold_minutes)])
         if self.allow_cpu_encoding:
             result.append("--allow-cpu")
         return result
@@ -9091,6 +9139,10 @@ class CodecFoundryWindow(QMainWindow):
         action_row = QWidget()
         action_layout = QHBoxLayout(action_row)
         action_layout.setContentsMargins(0, 3, 0, 0)
+        elapsed = QLabel()
+        elapsed.setObjectName("hint")
+        elapsed.setToolTip("从开始处理到最终文件写完，不含排队和校验")
+        action_layout.addWidget(elapsed)
         action_layout.addStretch(1)
         action = QPushButton()
         action.clicked.connect(
@@ -9109,6 +9161,7 @@ class CodecFoundryWindow(QMainWindow):
             "status": status_label,
             "engine": engine,
             "after": after,
+            "elapsed": elapsed,
             "action": action,
         }
         self.task_records[task_key] = record
@@ -9144,6 +9197,12 @@ class CodecFoundryWindow(QMainWindow):
         if not widgets or record is None:
             return
         previous_status = str(record.get("status") or "")
+        if status in {"waiting", "running"}:
+            record.pop("elapsed_seconds", None)
+        if payload is not None and "elapsed_seconds" in payload:
+            record["elapsed_seconds"] = payload["elapsed_seconds"]
+        elapsed = record.get("elapsed_seconds")
+        widgets["elapsed"].setText(format_processing_time(float(elapsed)) if elapsed is not None else "")
         if status == "waiting":
             record["retained_output"] = False
         if payload is not None and "retained_output" in payload:
@@ -10059,7 +10118,7 @@ class CodecFoundryWindow(QMainWindow):
         changes_title.setObjectName("sectionTitle")
         changes = QLabel(
             f"v{APP_VERSION}（当前版本）\n"
-            "  单视频预计编码超过 5 分钟时可自动分段并行，可在设置中关闭\n\n"
+            "  任务卡和日志显示落盘耗时。分段前测速 5 秒，阈值默认 3 分钟，可调整\n\n"
             "v1.6.1\n"
             "  新增非商业软件许可，分发时须免费提供对应源码\n\n"
             "v1.4.1\n"
