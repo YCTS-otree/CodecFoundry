@@ -1674,6 +1674,28 @@ class ParallelSingleVideoTests(unittest.TestCase):
         self.assertFalse(list(self.task.output.parent.glob("Temp/cf-parts-*")))
         return scheduler, commands, events
 
+    def test_fresh_overwrite_after_four_segments_tracks_single_engine(self):
+        scheduler, _, events = self.simulate(833)
+        self.assertEqual(len(scheduler.slot_completed), 4)
+        window = cf.CodecFoundryWindow()
+        self.addCleanup(_close_window, window)
+        for kind, payload in events:
+            window._handle_backend_event(kind, payload)
+        with mock.patch.object(cf, "write_batch_compression_reports", return_value=([], [])):
+            scheduler._finalize_chunk()
+        cf.set_event_callback(window._handle_backend_event)
+        settings = cf.replace(self.settings, parallel_single_video=False, overwrite=True)
+        plan = cf.JobPlan([self.task], [], [self.task], settings, [self.gpu], None, "hevc", "mp4")
+        args = cf.build_parser().parse_args(["--encoder-hyperthread"])
+        scheduler._append_request_locked(plan, args, fresh=True)
+        cf.emit_event("task_start", slot_id=0, output=str(self.task.output),
+                      equivalent_frames=30000, completed_equivalent_frames=scheduler.completed_work)
+        cf.emit_event("task_progress", slot_id=0, progress=0.58, equivalent_fps=100)
+        self.assertEqual(window.slot_widgets[0]["queue"].value(), 580)
+        self.assertEqual(window.overall_progress.value(), 580)
+        self.assertIn("ETA 00:02:06", window.overall_detail.text())
+        self.assertEqual(scheduler.completed_count, 0)
+
     def test_custom_threshold_suppresses_split(self):
         self.settings = cf.replace(self.settings, parallel_threshold_minutes=6)
         _, commands, _ = self.simulate(500)  # 300 seconds

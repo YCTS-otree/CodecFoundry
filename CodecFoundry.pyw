@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CodecFoundry v1.8.0: single-file PySide6 video transcoder.
+"""CodecFoundry v1.8.1: single-file PySide6 video transcoder.
 
 The backend and desktop UI intentionally live in this one source file.  The GPU
 capability database remains external data: driver/runtime discovery tells us which
@@ -407,7 +407,7 @@ VIDEO_EXTENSIONS = {
     ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4",
     ".mpeg", ".mpg", ".mts", ".ts", ".webm", ".wmv",
 }
-CODECFOUNDRY_VERSION = "1.8.0"
+CODECFOUNDRY_VERSION = "1.8.1"
 DEFAULT_PARALLEL_MINUTES = 3
 PARALLEL_SAMPLE_SECONDS = 5.0
 PREFERENCES_FORMAT_VERSION = "1.3.7"
@@ -5482,6 +5482,9 @@ class LiveScheduler:
             self.slots_by_codec.clear()
             self._next_slot_id = 0
             self.slot_completed.clear()
+            self.completed_work = 0.0
+            self.remaining_work = 0.0
+            self.completed_count = 0
         created_slots = self._ensure_slots_locked(
             plan.usable_gpus,
             plan.codec,
