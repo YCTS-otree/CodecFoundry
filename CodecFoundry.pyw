@@ -10120,26 +10120,30 @@ class CodecFoundryWindow(QMainWindow):
         changes_title = QLabel("更新内容")
         changes_title.setObjectName("sectionTitle")
         changes = QLabel(
-            f"v{APP_VERSION}（当前版本）\n"
-            "  任务卡和日志显示落盘耗时。分段前测速 5 秒，阈值默认 3 分钟，可调整\n\n"
-            "v1.6.1\n"
-            "  新增非商业软件许可，分发时须免费提供对应源码\n\n"
-            "v1.4.1\n"
-            "  HEVC / AV1 独立 CQ、择优机制与配置版本检查\n\n"
-            "v1.3.6\n"
-            "  1. GPU 能力字典迁移到 APPDATA，并支持在线原子更新\n"
-            "  2. 新增 GPU 型号近似匹配、未知型号试运行与 CPU 解码降级\n\n"
-            "v1.3.5\n"
-            "  1. 队列严格按任务卡从上到下执行，任务状态原位更新\n"
-            "  2. 修复停止残留进程、卡片拖拽嵌入和宽度自适应问题\n\n"
-            "v1.3.2-beta 及更早\n"
+            f"v{APP_VERSION}（当前版本）<br>"
+            "1. <b>新增单视频多引擎分段并行编码，理论提速倍速=引擎数</b><br>"
+            "2. 新增 AMD AMF 和 Intel Quick Sync 的 HEVC / AV1 编码与完整校验<br><br>"
+            "v1.6.1<br>"
+            "  新增非商业软件许可，分发时须免费提供对应源码<br><br>"
+            "v1.4.1<br>"
+            "  HEVC / AV1 独立 CQ、择优机制与配置版本检查<br><br>"
+            "v1.3.6<br>"
+            "  1. GPU 能力字典迁移到 APPDATA，并支持在线原子更新<br>"
+            "  2. 新增 GPU 型号近似匹配、未知型号试运行与 CPU 解码降级<br><br>"
+            "v1.3.5<br>"
+            "  1. 队列严格按任务卡从上到下执行，任务状态原位更新<br>"
+            "  2. 修复停止残留进程、卡片拖拽嵌入和宽度自适应问题<br><br>"
+            "v1.3.2-beta 及更早<br>"
             "  单实例 IPC、任务拖拽排序、FFmpeg 自动配置与更新检查"
         )
         changes.setWordWrap(True)
         changes.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         changes.setStyleSheet("color: #bfbfbf; line-height: 1.5;")
         layout.addWidget(changes_title)
-        layout.addWidget(changes, 1)
+        changes_scroll = QScrollArea()
+        changes_scroll.setWidgetResizable(True)
+        changes_scroll.setWidget(changes)
+        layout.addWidget(changes_scroll, 1)
 
         banner_cn = QLabel("技术宅照亮世界")
         banner_cn.setAlignment(Qt.AlignmentFlag.AlignCenter)
