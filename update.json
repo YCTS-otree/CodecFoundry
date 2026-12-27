@@ -1,13 +1,11 @@
 {
     "app": "CodecFoundry",
-    "latest": "1.6.0",
-    "latest_size": "53.6MB",
-    "published": "2026-11-29",
+    "latest": "1.8.1",
+    "latest_size": "54.2MB",
+    "published": "2026-12-28",
     "notes": [
-        "Windows 新增 AMD AMF 和 Intel Quick Sync 的 HEVC / AV1 编码与完整校验",
-        "NVIDIA、AMD、Intel 硬件加速可分别开关，纯 CPU 编解码默认关闭",
-        "补充 AMD、Intel 显卡能力表，硬件路径失败时可尝试其他可用路径",
-        "新增 Windows 启动统计，主窗口就绪或独立转码任务完成规划后在后台上报一次"
+        "新增单视频多引擎分段并行编码，理论提速倍速=引擎数",
+        "新增 AMD AMF 和 Intel Quick Sync 的 HEVC / AV1 编码与完整校验"
     ],
     "download_pages": [
         "https://gitee.com/otreee/CodecFoundry/releases/latest",

@@ -86,3 +86,6 @@
 
 ### Changed
 - 「关于」中的更新说明改为突出单视频多引擎分段并行编码，以及 AMD AMF 和 Intel Quick Sync 的编码校验。
+
+### Notes
+- 程序、AIP 工程、Setup 安装包和内嵌 MSI 的版本均已核对为 1.8.1。正式版已在 GitHub 和 Gitee 发布，从两平台下载的附件 SHA-256 均与本地文件一致。尚未试装，Gitee 源码镜像及标签仍指向旧提交 `778b2d9`。
